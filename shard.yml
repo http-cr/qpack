@@ -1,0 +1,13 @@
+name: qpack
+version: 0.1.0
+
+authors:
+  - Stephen Belanger <admin@stephenbelanger.com>
+
+crystal: '>= 1.17.1'
+
+license: MIT
+
+dependencies:
+  hpack:
+    github: Sequins-dev/hpack
