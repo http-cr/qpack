@@ -14,7 +14,7 @@ require "./qpack/decoder"
 #
 # RFC 9204: https://www.rfc-editor.org/rfc/rfc9204.html
 module QPACK
-  VERSION = "0.1.0"
+  VERSION = "1.0.0"
 
   # RFC 9204 Section 7.4: Implementation limits
   # Maximum integer value that can be decoded (62 bits)
