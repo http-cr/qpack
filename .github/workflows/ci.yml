@@ -11,6 +11,9 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+permissions:
+  contents: read
+
 jobs:
   test:
     runs-on: ubuntu-latest
@@ -35,12 +38,38 @@ jobs:
       run: shards install
 
     - name: Run specs
-      run: crystal spec -v
+      run: crystal spec --warnings=all -v
+
+  interop:
+    runs-on: ubuntu-latest
+
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Configure Git for private dependencies
+      env:
+        GH_TOKEN: ${{ secrets.ACCESS_PRIVATE_REPOS }}
+      run: |
+        if [ -n "$GH_TOKEN" ]; then
+          git config --global url."https://x-access-token:${GH_TOKEN}@github.com/".insteadOf "https://github.com/"
+        fi
+
+    - name: Install Crystal
+      uses: crystal-lang/install-crystal@v1
+      with:
+        crystal: latest
+
+    - name: Install dependencies
+      run: shards install
+
+    - name: Clone qpackers/qifs
+      run: git clone --depth 1 https://github.com/qpackers/qifs /tmp/qifs
+
+    - name: Run QIFS interop specs
+      run: QIFS_DIR=/tmp/qifs crystal spec spec/qpack/qifs_interop_spec.cr --warnings=all -v
 
   lint:
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
 
     steps:
     - uses: actions/checkout@v4
