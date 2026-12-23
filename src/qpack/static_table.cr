@@ -1,9 +1,17 @@
-# QPACK static table as defined in RFC 9204 Appendix A
+# QPACK static table as defined in RFC 9204 Appendix A.
 #
-# The static table consists of 99 entries (0-based indices 0..98)
-# predefined and available to both encoder and decoder.
-
+# The static table consists of 99 predefined `{name, value}` entries
+# (0-based indices `0..98`) available to both encoder and decoder.
 module QPACK
+  # Predefined 99-entry QPACK static table (RFC 9204 Appendix A).
+  #
+  # Entries are 0-indexed (`0..98`) and immutable. Prefer `StaticTable` helper
+  # methods for O(1) exact and name-only lookups.
+  #
+  # ```
+  # QPACK::STATIC_TABLE[17]  # => {":method", "GET"}
+  # QPACK::STATIC_TABLE.size # => 99
+  # ```
   STATIC_TABLE = [
     # Index 0
     {":authority", ""},
@@ -126,6 +134,18 @@ module QPACK
     {"x-frame-options", "sameorigin"},
   ]
 
+  # Lookup utilities for the RFC 9204 Appendix A QPACK static table.
+  #
+  # Provides O(1) index lookup (`[]`, `get`), O(1) exact `{name, value}` match
+  # (`find`), O(1) name-only lookup (`find_name`), and full name scan
+  # (`find_all_by_name`) over the 99 predefined static entries.
+  #
+  # ```
+  # QPACK::StaticTable[17]                       # => {":method", "GET"}
+  # QPACK::StaticTable.find(":status", "200")    # => 25
+  # QPACK::StaticTable.find_name("content-type") # => 44
+  # QPACK::StaticTable.size                      # => 99
+  # ```
   module StaticTable
     private EXACT_INDEX = begin
       map = Hash(Tuple(String, String), Int32).new(initial_capacity: STATIC_TABLE.size)
@@ -143,23 +163,61 @@ module QPACK
       map
     end
 
+    # Returns the `{name, value}` tuple at 0-based `index` (`0..98`).
+    #
+    # Raises `IndexError` if `index` is out of bounds.
+    #
+    # ```
+    # QPACK::StaticTable[17] # => {":method", "GET"}
+    # QPACK::StaticTable[25] # => {":status", "200"}
+    # ```
     def self.[](index : Int) : {String, String}
       STATIC_TABLE[index]
     end
 
+    # Returns the `{name, value}` tuple at 0-based `index`, or `nil` if `index`
+    # is out of range (`< 0` or `>= 99`).
+    #
+    # ```
+    # QPACK::StaticTable.get(1)  # => {":path", "/"}
+    # QPACK::StaticTable.get(99) # => nil
+    # QPACK::StaticTable.get(-1) # => nil
+    # ```
     def self.get(index : Int) : {String, String}?
       return nil if index < 0 || index >= STATIC_TABLE.size
       STATIC_TABLE.unsafe_fetch(index)
     end
 
+    # Returns the 0-based static table index matching both `name` and `value`
+    # in O(1) time, or `nil` if no exact match exists.
+    #
+    # ```
+    # QPACK::StaticTable.find(":method", "POST")  # => 20
+    # QPACK::StaticTable.find(":method", "PATCH") # => nil
+    # ```
     def self.find(name : String, value : String) : Int32?
       EXACT_INDEX[{name, value}]?
     end
 
+    # Returns the lowest 0-based static table index with the given `name` in
+    # O(1) time, or `nil` if `name` is not in the static table.
+    #
+    # ```
+    # QPACK::StaticTable.find_name(":status")   # => 24
+    # QPACK::StaticTable.find_name("x-unknown") # => nil
+    # ```
     def self.find_name(name : String) : Int32?
       NAME_INDEX[name]?
     end
 
+    # Returns all 0-based static table indices whose header name equals `name`.
+    #
+    # Returns an empty array if `name` is not present in the static table.
+    #
+    # ```
+    # QPACK::StaticTable.find_all_by_name(":scheme") # => [22, 23]
+    # QPACK::StaticTable.find_all_by_name("x-none")  # => []
+    # ```
     def self.find_all_by_name(name : String) : Array(Int32)
       indices = [] of Int32
       STATIC_TABLE.each_with_index do |(n, _v), i|
@@ -168,6 +226,11 @@ module QPACK
       indices
     end
 
+    # Returns the total number of entries in the QPACK static table (`99`).
+    #
+    # ```
+    # QPACK::StaticTable.size # => 99
+    # ```
     def self.size : Int32
       STATIC_TABLE.size
     end

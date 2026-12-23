@@ -6,26 +6,68 @@ require "./dynamic_table"
 require "hpack/huffman"
 
 module QPACK
-  # QPACK Encoder (RFC 9204)
+  # Stateful QPACK header encoder (RFC 9204 Section 2.1).
+  #
+  # Encodes HTTP/3 header lists into QPACK field sections and emits any
+  # corresponding dynamic table updates as encoder stream instructions. Tracks
+  # `known_received_count`, unacknowledged stream references, and blocked stream
+  # limits to prevent evicting entries still needed by the peer decoder and to
+  # respect `SETTINGS_QPACK_BLOCKED_STREAMS`.
+  #
+  # ```
+  # encoder = QPACK::Encoder.new(max_table_size: 4096, max_blocked_streams: 100)
+  # headers = QPACK::Headers.new([{":method", "GET"}, {":path", "/"}, {"x-foo", "bar"}])
+  #
+  # field_section, instructions, ric, blocks = encoder.encode(headers, stream_id: 0_u64)
+  # ```
   class Encoder
-    # Headers that should never be indexed (RFC 9204 Section 2.1.3)
+    # Sensitive header names that are never inserted into the dynamic table and
+    # are always encoded with the Never-Indexed (`N=1`) flag set (RFC 9204 Section 2.1.3).
+    #
+    # Includes `"authorization"`, `"cookie"`, and `"set-cookie"`.
     NEVER_INDEXED_HEADERS = Set{
       "authorization",
       "cookie",
       "set-cookie",
     }
 
+    # Dynamic table maintained by this encoder.
     getter dynamic_table : DynamicTable
+
+    # Maximum number of streams allowed to be blocked awaiting dynamic table updates.
     getter max_blocked_streams : Int32
+
+    # Maximum byte capacity permitted for the dynamic table (`SETTINGS_QPACK_MAX_TABLE_CAPACITY`).
     getter max_table_capacity : Int32
+
+    # Highest dynamic table insertion count known to have been received by the peer decoder.
     getter known_received_count : UInt64
+
+    # Whether Huffman coding is enabled for literal names and values (used only
+    # when the Huffman-encoded representation is strictly shorter than raw bytes).
     property? use_huffman : Bool
+
+    # Whether dynamic table insertions and dynamic references are enabled.
     property? use_dynamic_table : Bool
 
     @blocked_streams : Set(UInt64)
     # Per-stream list of unacknowledged sections: each section records {required_insert_count, min_referenced_index?}
     @unacked_sections : Hash(UInt64, Array(Tuple(UInt64, UInt64?)))
 
+    # Creates a new `Encoder`.
+    #
+    # - `max_table_size`: maximum dynamic table capacity in bytes (default `4096`).
+    # - `max_blocked_streams`: maximum concurrently blocked streams (default `100`).
+    # - `use_huffman`: whether to apply Huffman coding when beneficial (default `true`).
+    # - `use_dynamic_table`: whether to use the dynamic table (default `true`).
+    #
+    # Raises `EncoderStreamError` if `max_table_size` is negative.
+    #
+    # ```
+    # encoder = QPACK::Encoder.new(max_table_size: 4096, max_blocked_streams: 50)
+    # encoder.use_huffman?       # => true
+    # encoder.use_dynamic_table? # => true
+    # ```
     def initialize(max_table_size : Int32 = 4096, @max_blocked_streams : Int32 = 100, @use_huffman : Bool = true, @use_dynamic_table : Bool = true)
       @max_table_capacity = max_table_size
       @dynamic_table = DynamicTable.new(max_table_size)
@@ -34,14 +76,43 @@ module QPACK
       @unacked_sections = Hash(UInt64, Array(Tuple(UInt64, UInt64?))).new
     end
 
+    # Returns the number of streams currently tracked as potentially blocked on
+    # unacknowledged dynamic table insertions.
+    #
+    # ```
+    # encoder = QPACK::Encoder.new
+    # encoder.blocked_stream_count # => 0
+    # ```
     def blocked_stream_count : Int32
       @blocked_streams.size
     end
 
+    # Advances `known_received_count` to `count` if `count` is greater than the
+    # current value.
+    #
+    # ```
+    # encoder = QPACK::Encoder.new
+    # encoder.update_known_received_count(5_u64)
+    # encoder.known_received_count # => 5_u64
+    # ```
     def update_known_received_count(count : UInt64) : Nil
       @known_received_count = count if count > @known_received_count
     end
 
+    # Acknowledges the oldest unacknowledged encoded field section for
+    # `stream_id`, advancing `known_received_count` if applicable and clearing
+    # the stream from the blocked set.
+    #
+    # Typically called automatically by `#process_decoder_instructions` when a
+    # Section Acknowledgment is received.
+    #
+    # ```
+    # encoder = QPACK::Encoder.new
+    # headers = QPACK::Headers.new([{"x-custom", "val"}])
+    # encoder.encode(headers, stream_id: 4_u64)
+    # encoder.acknowledge_stream(4_u64)
+    # encoder.blocked_stream_count # => 0
+    # ```
     def acknowledge_stream(stream_id : UInt64) : Nil
       if sections = @unacked_sections[stream_id]?
         if section = sections.shift?
@@ -53,12 +124,39 @@ module QPACK
       @blocked_streams.delete(stream_id)
     end
 
+    # Releases all unacknowledged dynamic table references and blocked state
+    # associated with `stream_id` (RFC 9204 Section 2.1.1 / Section 4.4.2).
+    #
+    # ```
+    # encoder = QPACK::Encoder.new
+    # encoder.cancel_stream(4_u64)
+    # ```
     def cancel_stream(stream_id : UInt64) : Nil
       @unacked_sections.delete(stream_id)
       @blocked_streams.delete(stream_id)
     end
 
-    # Process decoder stream instructions (RFC 9204 Section 4.4)
+    # Processes one or more QPACK decoder stream instructions (RFC 9204 Section 4.4):
+    # - Section Acknowledgment (`1 StreamID(7+)`)
+    # - Stream Cancellation (`01 StreamID(6+)`)
+    # - Insert Count Increment (`00 Increment(6+)`)
+    #
+    # Raises `DecoderStreamError` if a Section Acknowledgment targets a stream
+    # with no unacknowledged sections, if an Insert Count Increment is zero or
+    # would exceed `dynamic_table.insertion_count`, or if an integer is malformed.
+    #
+    # ```
+    # encoder = QPACK::Encoder.new
+    # decoder = QPACK::Decoder.new
+    # headers = QPACK::Headers.new([{"x-key", "val"}])
+    # field_section, enc_inst, ric, _ = encoder.encode(headers, stream_id: 0_u64)
+    # decoder.process_encoder_instructions(enc_inst)
+    # decoder.decode(field_section, stream_id: 0_u64)
+    #
+    # ack = decoder.section_acknowledgment(0_u64)
+    # encoder.process_decoder_instructions(ack)
+    # encoder.known_received_count # => ric
+    # ```
     def process_decoder_instructions(instructions : Bytes) : Nil
       io = IO::Memory.new(instructions, writable: false)
 
@@ -92,8 +190,26 @@ module QPACK
       end
     end
 
-    # Encode ordered header pairs (supports HTTP/3 pseudo-headers and duplicate header names).
-    # Returns: `{encoded_field_section, encoder_stream_instructions, required_insert_count, blocks}`
+    # Encodes an ordered `Enumerable` of `{name, value}` header pairs into a
+    # QPACK field section (RFC 9204 Section 4.5).
+    #
+    # Supports HTTP/3 pseudo-headers (`:method`, `:scheme`, `:authority`,
+    # `:path`, `:status`) and duplicate header names. Header names are
+    # lowercased to ASCII before encoding, and sensitive headers listed in
+    # `NEVER_INDEXED_HEADERS` are never inserted into the dynamic table.
+    #
+    # Returns a 4-tuple `{field_section, encoder_instructions, required_insert_count, blocks}`:
+    # - `field_section`: encoded bytes to place in an HTTP/3 `HEADERS` frame.
+    # - `encoder_instructions`: dynamic table instructions to send on the QPACK encoder stream (may be empty).
+    # - `required_insert_count`: Required Insert Count for this field section (`0` if only static/literal fields were used).
+    # - `blocks`: `true` if `required_insert_count > known_received_count` (the decoder may block on this section).
+    #
+    # ```
+    # encoder = QPACK::Encoder.new
+    # headers = QPACK::Headers.new([{":method", "GET"}, {":path", "/"}, {"x-id", "42"}])
+    # field_section, instructions, ric, blocks = encoder.encode(headers, stream_id: 0_u64)
+    # field_section.empty? # => false
+    # ```
     def encode(headers : Enumerable(Tuple(String, String)), stream_id : UInt64? = nil) : {Bytes, Bytes, UInt64, Bool}
       encoder_instructions = IO::Memory.new
       field_section = IO::Memory.new
@@ -135,7 +251,19 @@ module QPACK
       {field_section.to_slice, encoder_instructions.to_slice, required_insert_count, blocks}
     end
 
-    # Encode `HTTP::Headers` (for non-pseudo headers or legacy callers).
+    # Encodes a standard library `HTTP::Headers` instance into a QPACK field section.
+    #
+    # Converts `headers` into ordered `{name, value}` pairs (expanding multi-value
+    # headers) and delegates to `#encode(Enumerable(Tuple(String, String)), UInt64?)`.
+    # For HTTP/3 requests or responses containing pseudo-headers, pass `QPACK::Headers`
+    # instead.
+    #
+    # ```
+    # encoder = QPACK::Encoder.new
+    # http_headers = HTTP::Headers{"content-type" => "application/json"}
+    # field_section, instructions, ric, blocks = encoder.encode(http_headers, stream_id: 0_u64)
+    # field_section.empty? # => false
+    # ```
     def encode(headers : HTTP::Headers, stream_id : UInt64? = nil) : {Bytes, Bytes, UInt64, Bool}
       pairs = Headers.new(headers.size)
       headers.each do |name, values|
@@ -146,7 +274,18 @@ module QPACK
       encode(pairs, stream_id)
     end
 
-    # Update dynamic table capacity (generates Set Dynamic Table Capacity instruction: 001xxxxx)
+    # Updates the dynamic table capacity to `new_size` bytes and returns the
+    # encoded Set Dynamic Table Capacity instruction (`001 Capacity(5+)`,
+    # RFC 9204 Section 4.3.1).
+    #
+    # Raises `EncoderStreamError` if `new_size` is negative or exceeds
+    # `max_table_capacity`.
+    #
+    # ```
+    # encoder = QPACK::Encoder.new(max_table_size: 4096)
+    # instruction = encoder.update_dynamic_table_size(1024)
+    # encoder.dynamic_table.max_size # => 1024
+    # ```
     def update_dynamic_table_size(new_size : Int32) : Bytes
       raise EncoderStreamError.new("Capacity (#{new_size}) exceeds max_table_capacity (#{@max_table_capacity})") if new_size > @max_table_capacity
       io = IO::Memory.new(4)
@@ -155,9 +294,24 @@ module QPACK
       io.to_slice
     end
 
-    # Insert a header with name reference (RFC 9204 Section 4.3.2)
-    # When `static` is false, `name_index` is an absolute index in the dynamic table,
-    # encoded on the wire as encoder-stream relative index `insert_count - abs - 1`.
+    # Inserts an entry into the dynamic table referencing an existing header
+    # name from the static or dynamic table, and returns the encoded Insert With
+    # Name Reference instruction (`1T NameIndex(6+)`, RFC 9204 Section 4.3.2).
+    #
+    # - When `static` is `true`, `name_index` is a 0-based `StaticTable` index.
+    # - When `static` is `false`, `name_index` is a permanent absolute index in
+    #   `dynamic_table`, which is encoded on the wire as the encoder-stream
+    #   relative index `insertion_count - abs_index - 1`.
+    #
+    # Raises `EncoderStreamError` if `name_index` is invalid/evicted or if the
+    # resulting entry exceeds the dynamic table capacity.
+    #
+    # ```
+    # encoder = QPACK::Encoder.new(max_table_size: 4096)
+    # # Static index 1 is {":path", "/"}
+    # instruction = encoder.insert_with_name_reference(1, "/api/v1", static: true)
+    # encoder.dynamic_table.insertion_count # => 1_u64
+    # ```
     def insert_with_name_reference(name_index : Int32 | UInt64, value : String, static : Bool) : Bytes
       io = IO::Memory.new
       value_huffman = should_use_huffman?(value)
@@ -182,8 +336,19 @@ module QPACK
       io.to_slice
     end
 
-    # Generate a Duplicate instruction (RFC 9204 Section 4.3.4)
-    # `index` is the absolute index in the dynamic table.
+    # Duplicates an existing dynamic table entry at permanent absolute `index`
+    # and returns the encoded Duplicate instruction (`000 Index(5+)`,
+    # RFC 9204 Section 4.3.4).
+    #
+    # Raises `EncoderStreamError` if `index` is invalid/evicted or if the
+    # duplicated entry cannot fit in the dynamic table.
+    #
+    # ```
+    # encoder = QPACK::Encoder.new(max_table_size: 4096)
+    # encoder.insert_with_literal_name("x-custom", "value")
+    # dup_instruction = encoder.duplicate(0_u64)
+    # encoder.dynamic_table.insertion_count # => 2_u64
+    # ```
     def duplicate(index : UInt64) : Bytes
       entry = @dynamic_table.get(index)
       raise EncoderStreamError.new("Invalid dynamic table index for duplicate: #{index}") if entry.nil?
@@ -197,7 +362,17 @@ module QPACK
       io.to_slice
     end
 
-    # Insert a header with literal name into the dynamic table (RFC 9204 Section 4.3.3)
+    # Inserts a header with a literal `name` and `value` into the dynamic table
+    # and returns the encoded Insert With Literal Name instruction
+    # (`01 H NameLen(5+)`, RFC 9204 Section 4.3.3).
+    #
+    # Raises `EncoderStreamError` if the entry exceeds the dynamic table capacity.
+    #
+    # ```
+    # encoder = QPACK::Encoder.new(max_table_size: 4096)
+    # instruction = encoder.insert_with_literal_name("x-region", "us-east")
+    # encoder.dynamic_table.insertion_count # => 1_u64
+    # ```
     def insert_with_literal_name(name : String, value : String) : Bytes
       io = IO::Memory.new
       insert_with_literal_name_internal(io, name, value)
@@ -366,6 +541,7 @@ module QPACK
       end
     end
 
+    # :nodoc:
     protected def encode_prefix(io : IO, required_insert_count : UInt64, delta_base : Int64) : Nil
       encoded_ric = encode_required_insert_count(required_insert_count)
       encode_integer(io, encoded_ric, 8)
@@ -380,7 +556,7 @@ module QPACK
       end
     end
 
-    # RFC 9204 Section 4.5.1.1
+    # :nodoc:
     protected def encode_required_insert_count(required_insert_count : UInt64) : UInt64
       return 0_u64 if required_insert_count == 0
 
@@ -390,6 +566,7 @@ module QPACK
       ((required_insert_count % (2_u64 * max_entries)) + 1_u64)
     end
 
+    # :nodoc:
     protected def encode_literal_with_name_ref(io : IO, name_index : Int32 | UInt64, value : String, static : Bool, never_index : Bool = false) : Nil
       if static
         prefix = 0x50_u8 # 0101xxxx (T=1)
@@ -403,6 +580,7 @@ module QPACK
       encode_string(io, value, should_use_huffman?(value))
     end
 
+    # :nodoc:
     protected def encode_literal_without_name_ref(field_io : IO, name : String, value : String, never_index : Bool = false) : Nil
       prefix = 0x20_u8
       prefix |= 0x10_u8 if never_index
@@ -424,6 +602,7 @@ module QPACK
       encode_string(field_io, value, should_use_huffman?(value))
     end
 
+    # :nodoc:
     protected def encode_string(io : IO, str : String, use_huffman : Bool) : Nil
       if use_huffman && @use_huffman && !str.empty?
         huff_size = Hpack::Huffman.encoded_size(str)
@@ -437,10 +616,12 @@ module QPACK
       io.write(str.to_slice)
     end
 
+    # :nodoc:
     protected def should_use_huffman?(str : String) : Bool
       @use_huffman && !str.empty?
     end
 
+    # :nodoc:
     protected def encode_integer(io : IO, value : UInt64, prefix_bits : Int32, prefix_byte : UInt8 = 0_u8) : Nil
       max_prefix = (1_u64 << prefix_bits) - 1
 

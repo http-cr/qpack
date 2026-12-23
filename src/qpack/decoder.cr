@@ -16,15 +16,55 @@ module QPACK
     end
   end
 
-  # QPACK Decoder (RFC 9204)
+  # Stateful QPACK header decoder (RFC 9204 Section 2.2).
+  #
+  # Decodes QPACK field sections from HTTP/3 `HEADERS` frames, applies encoder
+  # stream instructions to its dynamic table, buffers blocked streams that
+  # arrive before the required dynamic table insertions, and generates decoder
+  # stream instructions (`section_acknowledgment`, `stream_cancellation`,
+  # `insert_count_increment`).
+  #
+  # ```
+  # encoder = QPACK::Encoder.new
+  # decoder = QPACK::Decoder.new
+  #
+  # headers = QPACK::Headers.new([{":method", "GET"}, {":path", "/"}, {"x-a", "1"}])
+  # field_section, enc_instructions, _ric, _blocks = encoder.encode(headers, stream_id: 0_u64)
+  #
+  # # Out-of-order delivery: field section arrives before encoder instructions
+  # result = decoder.decode(field_section, stream_id: 0_u64)
+  # result.blocked? # => true
+  #
+  # # Once encoder instructions arrive, blocked streams are automatically unblocked
+  # unblocked = decoder.process_encoder_instructions(enc_instructions)
+  # unblocked.size # => 1
+  # ```
   class Decoder
+    # Dynamic table maintained by this decoder.
     getter dynamic_table : DynamicTable
+
+    # Maximum permitted byte capacity of the dynamic table (`SETTINGS_QPACK_MAX_TABLE_CAPACITY`).
     getter max_table_capacity : Int32
+
+    # Maximum number of streams allowed to be blocked simultaneously (`SETTINGS_QPACK_BLOCKED_STREAMS`).
     getter max_blocked_streams : Int32
+
+    # Highest insertion count known to have been received and processed by this decoder.
     getter known_received_count : UInt64
 
     @stream_states : Hash(UInt64, StreamState)
 
+    # Creates a new `Decoder`.
+    #
+    # - `max_table_size`: maximum dynamic table capacity in bytes (default `4096`).
+    # - `max_blocked_streams`: maximum concurrently blocked streams (default `100`).
+    #
+    # Raises `EncoderStreamError` if `max_table_size` is negative.
+    #
+    # ```
+    # decoder = QPACK::Decoder.new(max_table_size: 4096, max_blocked_streams: 100)
+    # decoder.blocked_stream_count # => 0
+    # ```
     def initialize(max_table_size : Int32 = 4096, @max_blocked_streams : Int32 = 100)
       @max_table_capacity = max_table_size
       @dynamic_table = DynamicTable.new(max_table_size)
@@ -32,6 +72,13 @@ module QPACK
       @stream_states = Hash(UInt64, StreamState).new
     end
 
+    # Returns `true` if `stream_id` is currently blocked waiting for dynamic
+    # table insertions.
+    #
+    # ```
+    # decoder = QPACK::Decoder.new
+    # decoder.stream_blocked?(0_u64) # => false
+    # ```
     def stream_blocked?(stream_id : UInt64) : Bool
       if state = @stream_states[stream_id]?
         state.blocked?
@@ -40,29 +87,93 @@ module QPACK
       end
     end
 
+    # Returns the number of streams currently blocked awaiting dynamic table updates.
+    #
+    # ```
+    # decoder = QPACK::Decoder.new
+    # decoder.blocked_stream_count # => 0
+    # ```
     def blocked_stream_count : Int32
       @stream_states.each_value.count(&.blocked?)
     end
 
+    # Removes any tracked or blocked state for `stream_id`.
+    #
+    # Call this when a QUIC stream is reset or aborted, alongside sending a
+    # `#stream_cancellation` instruction on the decoder stream.
+    #
+    # ```
+    # decoder = QPACK::Decoder.new
+    # decoder.cancel_stream(4_u64)
+    # decoder.stream_blocked?(4_u64) # => false
+    # ```
     def cancel_stream(stream_id : UInt64) : Nil
       @stream_states.delete(stream_id)
     end
 
-    # Result of decoding operation
+    # Outcome of a `Decoder#decode` call.
+    #
+    # A `DecodeResult` represents one of three states:
+    # 1. **Success** (`#success? == true`): `headers` is populated and `blocked?` is `false`.
+    # 2. **Blocked** (`#blocked? == true`): `required_insert_count` exceeds the
+    #    decoder's current `dynamic_table.insertion_count`; call
+    #    `Decoder#process_encoder_instructions` when encoder stream bytes arrive.
+    # 3. **Error** (`#error` non-`nil`): field-line decoding failed (e.g. invalid
+    #    index, Huffman error, limit error, or truncated input).
+    #
+    # ```
+    # result = decoder.decode(field_section, stream_id: 0_u64)
+    # if result.success?
+    #   puts result.headers
+    # elsif result.blocked?
+    #   puts "Waiting for insertion count #{result.required_insert_count}"
+    # else
+    #   puts "Decode error: #{result.error}"
+    # end
+    # ```
     struct DecodeResult
+      # Decoded header list on success, or `nil` if blocked or failed.
       getter headers : HeaderList?
+
+      # `true` if decoding is blocked waiting for dynamic table insertions.
       getter? blocked : Bool
+
+      # Required Insert Count decoded from the field section prefix (RFC 9204 Section 4.5.1.1).
       getter required_insert_count : UInt64
+
+      # Human-readable error message if field-line decoding failed, or `nil` otherwise.
       getter error : String?
 
+      # Creates a new `DecodeResult`.
+      #
+      # ```
+      # res = QPACK::Decoder::DecodeResult.new(headers: QPACK::Headers.new([{":status", "200"}]))
+      # res.success? # => true
+      # ```
       def initialize(@headers : HeaderList? = nil, @blocked : Bool = false, @required_insert_count : UInt64 = 0_u64, @error : String? = nil)
       end
 
+      # Returns `true` if decoding succeeded (not blocked, `headers` is present,
+      # and `error` is `nil`).
+      #
+      # ```
+      # res = QPACK::Decoder::DecodeResult.new(blocked: true, required_insert_count: 2_u64)
+      # res.success? # => false
+      # ```
       def success? : Bool
         !blocked? && !headers.nil? && error.nil?
       end
 
-      # Convert non-pseudo headers into stdlib `HTTP::Headers`.
+      # Converts non-pseudo headers from `#headers` into a standard library
+      # `HTTP::Headers`, or returns `nil` if `#headers` is `nil`.
+      #
+      # Pseudo-headers (names starting with `':'`) are omitted.
+      #
+      # ```
+      # headers = QPACK::Headers.new([{":status", "200"}, {"server", "crystal"}])
+      # res = QPACK::Decoder::DecodeResult.new(headers: headers)
+      # res.to_http_headers.try(&.["server"]) # => "crystal"
+      # ```
       def to_http_headers : HTTP::Headers?
         list = @headers
         return nil unless list
@@ -75,8 +186,27 @@ module QPACK
       end
     end
 
-    # Decode a field section (from HEADERS frame)
-    # Returns DecodeResult indicating success, blocking, or error.
+    # Decodes a QPACK encoded field section (RFC 9204 Section 4.5).
+    #
+    # If `required_insert_count > dynamic_table.insertion_count`, the stream is
+    # marked blocked (caching `field_section` when `stream_id` is provided) and
+    # a blocked `DecodeResult` is returned.
+    #
+    # Field-line decompression, Huffman, limit, and EOF errors are captured in
+    # the returned `DecodeResult#error`.
+    #
+    # Raises `DecompressionError` if the field section prefix is malformed or if
+    # blocking `stream_id` would exceed `max_blocked_streams`.
+    #
+    # ```
+    # encoder = QPACK::Encoder.new
+    # decoder = QPACK::Decoder.new
+    # field_section, enc_inst, _ric, _ = encoder.encode(QPACK::Headers.new([{":method", "GET"}]), 0_u64)
+    # decoder.process_encoder_instructions(enc_inst) unless enc_inst.empty?
+    #
+    # result = decoder.decode(field_section, stream_id: 0_u64)
+    # result.success? # => true
+    # ```
     def decode(field_section : Bytes, stream_id : UInt64? = nil) : DecodeResult
       io = IO::Memory.new(field_section, writable: false)
 
@@ -158,7 +288,18 @@ module QPACK
       headers
     end
 
-    # Try to unblock blocked streams after dynamic table update
+    # Attempts to decode all currently blocked streams whose
+    # `required_insert_count <= dynamic_table.insertion_count`.
+    #
+    # Returns an array of `{stream_id, headers}` tuples for each stream that
+    # was successfully unblocked and decoded.
+    #
+    # ```
+    # unblocked = decoder.try_unblock_streams
+    # unblocked.each do |stream_id, headers|
+    #   puts "Unblocked stream #{stream_id}: #{headers.size} headers"
+    # end
+    # ```
     def try_unblock_streams : Array({UInt64, HeaderList})
       unblocked = Array({UInt64, HeaderList}).new
 
@@ -176,7 +317,25 @@ module QPACK
       unblocked
     end
 
-    # Process encoder stream instructions (RFC 9204 Section 4.3)
+    # Processes one or more QPACK encoder stream instructions (RFC 9204 Section 4.3):
+    # - Set Dynamic Table Capacity (`001 Capacity(5+)`)
+    # - Insert With Name Reference (`1T NameIndex(6+)`)
+    # - Insert With Literal Name (`01 H NameLen(5+)`)
+    # - Duplicate (`000 Index(5+)`)
+    #
+    # Automatically attempts to unblock any waiting streams when new entries are
+    # inserted, returning an array of `{stream_id, headers}` tuples for streams
+    # that became decodable.
+    #
+    # Raises `EncoderStreamError` on malformed instructions, invalid or evicted
+    # table references, capacity violations, Huffman errors, or limit errors.
+    #
+    # ```
+    # unblocked = decoder.process_encoder_instructions(enc_instructions)
+    # unblocked.each do |stream_id, headers|
+    #   puts "Decoded stream #{stream_id}: #{headers[":method"]?}"
+    # end
+    # ```
     def process_encoder_instructions(instructions : Bytes) : Array({UInt64, HeaderList})
       io = IO::Memory.new(instructions, writable: false)
       table_modified = false
@@ -216,21 +375,52 @@ module QPACK
       end
     end
 
-    # Generate Section Acknowledgment instruction (RFC 9204 Section 4.4.1): 1 StreamID(7+)
+    # Encodes a Section Acknowledgment decoder stream instruction
+    # (`1 StreamID(7+)`, RFC 9204 Section 4.4.1) for `stream_id`.
+    #
+    # Send these bytes on the QPACK decoder stream after successfully decoding
+    # a field section whose `required_insert_count > 0`.
+    #
+    # ```
+    # decoder = QPACK::Decoder.new
+    # ack = decoder.section_acknowledgment(4_u64)
+    # ack # => Bytes[0x84]
+    # ```
     def section_acknowledgment(stream_id : UInt64) : Bytes
       io = IO::Memory.new(2)
       encode_integer(io, stream_id, 7, 0x80_u8)
       io.to_slice
     end
 
-    # Generate Stream Cancellation instruction (RFC 9204 Section 4.4.2): 01 StreamID(6+)
+    # Encodes a Stream Cancellation decoder stream instruction
+    # (`01 StreamID(6+)`, RFC 9204 Section 4.4.2) for `stream_id`.
+    #
+    # Send these bytes on the QPACK decoder stream when a stream is reset or
+    # cancelled so the peer encoder can release pinned dynamic table entries.
+    #
+    # ```
+    # decoder = QPACK::Decoder.new
+    # cancel = decoder.stream_cancellation(4_u64)
+    # cancel # => Bytes[0x44]
+    # ```
     def stream_cancellation(stream_id : UInt64) : Bytes
       io = IO::Memory.new(2)
       encode_integer(io, stream_id, 6, 0x40_u8)
       io.to_slice
     end
 
-    # Generate Insert Count Increment instruction (RFC 9204 Section 4.4.3): 00 Increment(6+)
+    # Encodes an Insert Count Increment decoder stream instruction
+    # (`00 Increment(6+)`, RFC 9204 Section 4.4.3).
+    #
+    # Notifies the peer encoder that `increment` additional dynamic table
+    # entries have been received on the encoder stream. Per RFC 9204 Section
+    # 4.4.3, `increment` MUST be non-zero.
+    #
+    # ```
+    # decoder = QPACK::Decoder.new
+    # inc = decoder.insert_count_increment(3_u64)
+    # inc # => Bytes[0x03]
+    # ```
     def insert_count_increment(increment : UInt64) : Bytes
       io = IO::Memory.new(2)
       encode_integer(io, increment, 6, 0x00_u8)
