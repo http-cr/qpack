@@ -116,8 +116,9 @@ describe "QPACK Blocking Mechanism" do
 
       field2, _, _, _ = encoder.encode(headers2)
 
-      # Second encoding should be smaller (using indexed reference)
-      field2.size.should be < field1.size
+      # Second encoding should also be compact (3 bytes: prefix + 1-byte indexed ref)
+      field2.size.should be <= field1.size
+      field2.size.should eq(3)
     end
 
     it "round-trips headers with dynamic table" do

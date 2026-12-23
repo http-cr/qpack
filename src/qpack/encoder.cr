@@ -1,427 +1,424 @@
 require "http/headers"
+require "./errors"
+require "./headers"
 require "./static_table"
 require "./dynamic_table"
 require "hpack/huffman"
 
 module QPACK
   # QPACK Encoder (RFC 9204)
-  #
-  # Encodes HTTP headers for HTTP/3 using QPACK compression.
-  # Unlike HPACK, QPACK is designed for out-of-order delivery on QUIC streams.
   class Encoder
+    # Headers that should never be indexed (RFC 9204 Section 2.1.3)
+    NEVER_INDEXED_HEADERS = Set{
+      "authorization",
+      "cookie",
+      "set-cookie",
+    }
+
     getter dynamic_table : DynamicTable
     getter max_blocked_streams : Int32
+    getter max_table_capacity : Int32
+    getter known_received_count : UInt64
     property? use_huffman : Bool
     property? use_dynamic_table : Bool
 
-    # Track blocked streams
     @blocked_streams : Set(UInt64)
-    @known_received_count : UInt64
+    # Per-stream list of unacknowledged sections: each section records {required_insert_count, min_referenced_index?}
+    @unacked_sections : Hash(UInt64, Array(Tuple(UInt64, UInt64?)))
 
     def initialize(max_table_size : Int32 = 4096, @max_blocked_streams : Int32 = 100, @use_huffman : Bool = true, @use_dynamic_table : Bool = true)
+      @max_table_capacity = max_table_size
       @dynamic_table = DynamicTable.new(max_table_size)
       @blocked_streams = Set(UInt64).new
       @known_received_count = 0_u64
+      @unacked_sections = Hash(UInt64, Array(Tuple(UInt64, UInt64?))).new
     end
 
-    # Get number of currently blocked streams
     def blocked_stream_count : Int32
       @blocked_streams.size
     end
 
-    # Update known received count (from decoder acknowledgments)
-    def update_known_received_count(count : UInt64)
-      @known_received_count = count
+    def update_known_received_count(count : UInt64) : Nil
+      @known_received_count = count if count > @known_received_count
     end
 
-    # Acknowledge a stream (unblock it)
-    def acknowledge_stream(stream_id : UInt64)
+    def acknowledge_stream(stream_id : UInt64) : Nil
+      if sections = @unacked_sections[stream_id]?
+        if section = sections.shift?
+          ric = section[0]
+          @known_received_count = ric if ric > @known_received_count
+          @unacked_sections.delete(stream_id) if sections.empty?
+        end
+      end
       @blocked_streams.delete(stream_id)
     end
 
-    # Cancel a stream (unblock it)
-    def cancel_stream(stream_id : UInt64)
+    def cancel_stream(stream_id : UInt64) : Nil
+      @unacked_sections.delete(stream_id)
       @blocked_streams.delete(stream_id)
     end
 
-    # Encode headers to field section (for HEADERS frame)
-    # Returns: {encoded_field_section, encoder_stream_instructions, required_insert_count, blocks}
-    #
-    # The encoder_stream_instructions should be sent on the encoder stream.
-    # The encoded_field_section goes in the HEADERS frame on the request stream.
-    # required_insert_count indicates which dynamic table entries must be available
-    # blocks indicates whether this encoding will block the stream
-    def encode(headers : HTTP::Headers, stream_id : UInt64? = nil) : {Bytes, Bytes, UInt64, Bool}
+    # Process decoder stream instructions (RFC 9204 Section 4.4)
+    def process_decoder_instructions(instructions : Bytes) : Nil
+      io = IO::Memory.new(instructions, writable: false)
+
+      while io.pos < io.size
+        first_byte = io.read_byte
+        break if first_byte.nil?
+
+        if (first_byte & 0x80) == 0x80
+          # Section Acknowledgment: 1 StreamID(7+)
+          stream_id = decode_integer(io, first_byte, 7)
+          sections = @unacked_sections[stream_id]?
+          if sections.nil? || sections.empty?
+            raise DecoderStreamError.new("Section acknowledgment for stream #{stream_id} with no unacknowledged sections")
+          end
+          acknowledge_stream(stream_id)
+        elsif (first_byte & 0xC0) == 0x40
+          # Stream Cancellation: 01 StreamID(6+)
+          stream_id = decode_integer(io, first_byte, 6)
+          cancel_stream(stream_id)
+        else
+          # Insert Count Increment: 00 Increment(6+)
+          increment = decode_integer(io, first_byte, 6)
+          if increment == 0
+            raise DecoderStreamError.new("Insert Count Increment must be non-zero")
+          end
+          if @known_received_count + increment > @dynamic_table.insertion_count
+            raise DecoderStreamError.new("Insert Count Increment (#{increment}) exceeds insertion count (#{@dynamic_table.insertion_count})")
+          end
+          @known_received_count += increment
+        end
+      end
+    end
+
+    # Encode ordered header pairs (supports HTTP/3 pseudo-headers and duplicate header names).
+    # Returns: `{encoded_field_section, encoder_stream_instructions, required_insert_count, blocks}`
+    def encode(headers : Enumerable(Tuple(String, String)), stream_id : UInt64? = nil) : {Bytes, Bytes, UInt64, Bool}
       encoder_instructions = IO::Memory.new
       field_section = IO::Memory.new
 
-      # Determine encoding strategy for each header
-      header_encodings, largest_reference, entries_to_insert = determine_header_encodings(headers)
+      min_pinned = oldest_referenced_index
+      can_block = !at_blocked_limit? || (stream_id && @blocked_streams.includes?(stream_id))
 
-      # Determine if we should skip dynamic table insertions
-      potential_blocks = should_block?(largest_reference, entries_to_insert)
-      skip_dynamic_insert = at_blocked_limit? && potential_blocks
+      # First pass: plan encodings and perform dynamic table insertions where beneficial
+      planned = Array(Tuple(String, String, Symbol, UInt64?)).new
+      largest_reference = 0_u64
+      min_ref_in_section : UInt64? = nil
 
-      # Process dynamic table insertions
-      process_dynamic_table_insertions(encoder_instructions, entries_to_insert, skip_dynamic_insert)
-      required_insert_count = @use_dynamic_table && !skip_dynamic_insert && !entries_to_insert.empty? ? @dynamic_table.insertion_count : largest_reference
+      headers.each do |raw_name, value|
+        name = ascii_downcase(raw_name)
+        never_index = NEVER_INDEXED_HEADERS.includes?(name)
 
-      # Calculate encoding parameters
-      base = required_insert_count.to_i32
-      delta_base = 0
+        if static_idx = StaticTable.find(name, value)
+          planned << {name, value, :static_indexed, static_idx.to_u64}
+          next
+        end
+
+        if @use_dynamic_table && @dynamic_table.max_size > 0 && !never_index
+          # Check existing dynamic table exact match
+          if dyn_idx = @dynamic_table.find(name, value)
+            if dyn_idx + 1 <= @known_received_count || can_block
+              planned << {name, value, :dynamic_indexed, dyn_idx}
+              largest_reference = dyn_idx + 1 if dyn_idx + 1 > largest_reference
+              min_ref_in_section = min_ref_in_section ? Math.min(min_ref_in_section, dyn_idx) : dyn_idx
+              next
+            end
+          end
+
+          # Consider inserting into dynamic table if it fits and won't evict pinned entries
+          entry_size = name.bytesize + value.bytesize + 32
+          if can_block && entry_size <= @dynamic_table.max_size // 2 &&
+             @dynamic_table.can_insert?(entry_size, min_pinned)
+            inserted_idx = if static_name_idx = StaticTable.find_name(name)
+                             insert_with_static_name(encoder_instructions, static_name_idx, value)
+                           else
+                             insert_with_literal_name_internal(encoder_instructions, name, value)
+                           end
+            planned << {name, value, :dynamic_indexed, inserted_idx}
+            largest_reference = inserted_idx + 1 if inserted_idx + 1 > largest_reference
+            min_ref_in_section = min_ref_in_section ? Math.min(min_ref_in_section, inserted_idx) : inserted_idx
+            next
+          end
+        end
+
+        # Fallback to static name ref, dynamic name ref, or full literal
+        if static_name_idx = StaticTable.find_name(name)
+          planned << {name, value, :static_literal, static_name_idx.to_u64}
+        elsif @use_dynamic_table && !never_index && (dyn_name_idx = @dynamic_table.find_name(name)) &&
+              (dyn_name_idx + 1 <= @known_received_count || can_block)
+          planned << {name, value, :dynamic_literal, dyn_name_idx}
+          largest_reference = dyn_name_idx + 1 if dyn_name_idx + 1 > largest_reference
+          min_ref_in_section = min_ref_in_section ? Math.min(min_ref_in_section, dyn_name_idx) : dyn_name_idx
+        else
+          planned << {name, value, :literal, nil}
+        end
+      end
+
+      required_insert_count = largest_reference
+      base = required_insert_count
+      delta_base = 0_i64
       blocks = required_insert_count > @known_received_count
 
-      # Encode prefix and field lines
       encode_prefix(field_section, required_insert_count, delta_base)
-      encode_all_fields(field_section, header_encodings, base, skip_dynamic_insert)
 
-      # Track blocked stream
-      @blocked_streams.add(stream_id) if blocks && stream_id
+      planned.each do |name, value, type, index|
+        never_index = NEVER_INDEXED_HEADERS.includes?(name)
+        encode_single_field(field_section, name, value, type, index, base, never_index)
+      end
+
+      if stream_id && required_insert_count > 0
+        sections = (@unacked_sections[stream_id] ||= Array(Tuple(UInt64, UInt64?)).new)
+        sections << {required_insert_count, min_ref_in_section}
+        @blocked_streams.add(stream_id) if blocks
+      end
 
       {field_section.to_slice, encoder_instructions.to_slice, required_insert_count, blocks}
     end
 
-    # Headers that should never be indexed (RFC 9204 Section 2.1.3)
-    NEVER_INDEXED_HEADERS = [
-      "authorization",
-      "cookie",
-      "set-cookie",
-    ]
-
-    # Check if a header should never be indexed
-    private def never_indexed?(name : String) : Bool
-      NEVER_INDEXED_HEADERS.includes?(name.downcase)
+    # Encode `HTTP::Headers` (for non-pseudo headers or legacy callers).
+    def encode(headers : HTTP::Headers, stream_id : UInt64? = nil) : {Bytes, Bytes, UInt64, Bool}
+      pairs = Headers.new(headers.size)
+      headers.each do |name, values|
+        values.each do |value|
+          pairs.add(name, value)
+        end
+      end
+      encode(pairs, stream_id)
     end
 
-    # Check if encoding will block
-    private def should_block?(largest_reference : UInt64, entries_to_insert)
-      (largest_reference > @known_received_count) ||
-        (!entries_to_insert.empty? && (@dynamic_table.insertion_count + entries_to_insert.size) > @known_received_count)
+    # Update dynamic table capacity (generates Set Dynamic Table Capacity instruction: 001xxxxx)
+    def update_dynamic_table_size(new_size : Int32) : Bytes
+      raise EncoderStreamError.new("Capacity (#{new_size}) exceeds max_table_capacity (#{@max_table_capacity})") if new_size > @max_table_capacity
+      io = IO::Memory.new(4)
+      encode_integer(io, new_size.to_u64, 5, 0x20_u8)
+      @dynamic_table.update_max_size(new_size)
+      io.to_slice
     end
 
-    # Check if at blocked streams limit
+    # Insert a header with name reference (RFC 9204 Section 4.3.2)
+    # When `static` is false, `name_index` is an absolute index in the dynamic table,
+    # encoded on the wire as encoder-stream relative index `insert_count - abs - 1`.
+    def insert_with_name_reference(name_index : Int32 | UInt64, value : String, static : Bool) : Bytes
+      io = IO::Memory.new
+      value_huffman = should_use_huffman?(value)
+
+      if static
+        entry = StaticTable.get(name_index.to_i32)
+        raise EncoderStreamError.new("Invalid static table index: #{name_index}") if entry.nil?
+        encode_integer(io, name_index.to_u64, 6, 0xC0_u8)
+        encode_string(io, value, value_huffman)
+        @dynamic_table.insert(entry[0], value)
+      else
+        abs_index = name_index.to_u64
+        entry = @dynamic_table.get(abs_index)
+        raise EncoderStreamError.new("Invalid dynamic table index: #{abs_index}") if entry.nil?
+        # RFC 9204 Section 3.2.5: encoder stream relative index = insert_count - abs - 1
+        rel_index = @dynamic_table.insertion_count - abs_index - 1_u64
+        encode_integer(io, rel_index, 6, 0x80_u8)
+        encode_string(io, value, value_huffman)
+        @dynamic_table.insert(entry.name, value)
+      end
+
+      io.to_slice
+    end
+
+    # Generate a Duplicate instruction (RFC 9204 Section 4.3.4)
+    # `index` is the absolute index in the dynamic table.
+    def duplicate(index : UInt64) : Bytes
+      entry = @dynamic_table.get(index)
+      raise EncoderStreamError.new("Invalid dynamic table index for duplicate: #{index}") if entry.nil?
+
+      io = IO::Memory.new(4)
+      # RFC 9204 Section 3.2.5: encoder stream relative index = insert_count - abs - 1
+      rel_index = @dynamic_table.insertion_count - index - 1_u64
+      encode_integer(io, rel_index, 5, 0x00_u8)
+
+      @dynamic_table.insert(entry.name, entry.value)
+      io.to_slice
+    end
+
+    # Insert a header with literal name into the dynamic table (RFC 9204 Section 4.3.3)
+    def insert_with_literal_name(name : String, value : String) : Bytes
+      io = IO::Memory.new
+      insert_with_literal_name_internal(io, name, value)
+      io.to_slice
+    end
+
+    private def oldest_referenced_index : UInt64?
+      oldest : UInt64? = nil
+      @unacked_sections.each_value do |sections|
+        sections.each do |(_ric, min_ref)|
+          if ref = min_ref
+            oldest = oldest ? Math.min(oldest, ref) : ref
+          end
+        end
+      end
+      oldest
+    end
+
     private def at_blocked_limit? : Bool
       @blocked_streams.size >= @max_blocked_streams
     end
 
-    # Encode all field lines
-    private def encode_all_fields(field_section : IO, header_encodings, base : Int32, skip_dynamic_insert : Bool)
-      header_encodings.each do |name, value, type, index|
-        never_index = never_indexed?(name)
-
-        # Convert dynamic references to literals if we skipped insertion
-        encoding_type = (skip_dynamic_insert && (type == :dynamic_indexed || type == :dynamic_literal)) ? :literal : type
-
-        encode_single_field(field_section, name, value, encoding_type, index, base, never_index)
-      end
-    end
-
-    # Simple heuristic for whether to insert into dynamic table
-    private def should_insert_to_table?(name : String, value : String) : Bool
-      # Never index sensitive headers
-      return false if never_indexed?(name)
-
-      # Don't insert very large values
-      entry_size = name.bytesize + value.bytesize + 32
-      return false if entry_size > @dynamic_table.max_size / 2
-
-      # Insert common headers that might be reused
-      true
-    end
-
-    # Determine encoding strategy for each header
-    private def determine_header_encodings(headers : HTTP::Headers)
-      header_encodings = [] of {String, String, Symbol, UInt64?}
-      largest_reference = 0_u64
-      entries_to_insert = [] of {String, String}
-
-      headers.each do |name, values|
-        values.each do |value|
-          encoding, reference, should_insert = determine_single_header_encoding(name.downcase, value)
-          header_encodings << encoding
-          largest_reference = Math.max(largest_reference, reference) if reference > 0
-          entries_to_insert << {encoding[0], value} if should_insert
+    private def ascii_downcase(str : String) : String
+      needs_downcase = false
+      str.each_byte do |b|
+        if b >= 'A'.ord && b <= 'Z'.ord
+          needs_downcase = true
+          break
         end
       end
-
-      {header_encodings, largest_reference, entries_to_insert}
+      needs_downcase ? str.downcase : str
     end
 
-    # Determine encoding for a single header
-    private def determine_single_header_encoding(name : String, value : String)
-      # Try static table first (exact match)
-      if static_index = StaticTable.find(name, value)
-        return { {name, value, :static_indexed, static_index.to_u64}, 0_u64, false }
-      end
-
-      # Try static table (name only)
-      if name_index = StaticTable.find_name(name)
-        return { {name, value, :static_literal, name_index.to_u64}, 0_u64, false }
-      end
-
-      # Try dynamic table if enabled
-      if @use_dynamic_table
-        # Try exact match in dynamic table
-        if dynamic_index = @dynamic_table.find(name, value)
-          return { {name, value, :dynamic_indexed, dynamic_index}, dynamic_index + 1, false }
-        end
-
-        # Try name match in dynamic table
-        if name_index = @dynamic_table.find_name(name)
-          return { {name, value, :dynamic_literal, name_index}, name_index + 1, true }
-        end
-
-        # Not in any table - will need to insert
-        return { {name, value, :literal, nil}, 0_u64, true }
-      end
-
-      # Dynamic table disabled - use literal
-      { {name, value, :literal, nil}, 0_u64, false }
-    end
-
-    # Process dynamic table insertions
-    private def process_dynamic_table_insertions(encoder_instructions : IO, entries_to_insert, skip : Bool)
-      return 0_u64 if !@use_dynamic_table || entries_to_insert.empty? || skip
-
-      initial_count = @dynamic_table.insertion_count
-
-      entries_to_insert.each do |name, value|
-        next unless should_insert_to_table?(name, value)
-
-        if name_index = StaticTable.find_name(name)
-          insert_with_static_name(encoder_instructions, name_index, value)
-        else
-          insert_with_literal_name_internal(encoder_instructions, name, value)
-        end
-      end
-
-      @dynamic_table.insertion_count - initial_count
-    end
-
-    # Insert entry using static table name reference
-    private def insert_with_static_name(io : IO, name_index : Int32, value : String)
-      value_huffman = should_use_huffman?(value)
+    private def insert_with_static_name(io : IO, name_index : Int32, value : String) : UInt64
       encode_integer(io, name_index.to_u64, 6, 0xC0_u8)
-      encode_string(io, value, value_huffman)
-
-      if entry = StaticTable.get(name_index)
-        @dynamic_table.insert(entry[0], value)
-      end
+      encode_string(io, value, should_use_huffman?(value))
+      entry = StaticTable.get(name_index) || raise EncoderStreamError.new("Invalid static index #{name_index}")
+      @dynamic_table.insert(entry[0], value)
     end
 
-    # Insert entry with literal name (internal version for encode)
-    private def insert_with_literal_name_internal(io : IO, name : String, value : String)
-      name_huffman = should_use_huffman?(name)
-      value_huffman = should_use_huffman?(value)
-
-      prefix = 0x40_u8
-      prefix |= 0x20_u8 if name_huffman
-
-      if name_huffman && @use_huffman
-        encoded = Hpack::Huffman.encode(name)
-        encode_integer(io, encoded.size.to_u64, 5, prefix)
-        io.write(encoded)
+    private def insert_with_literal_name_internal(io : IO, name : String, value : String) : UInt64
+      if @use_huffman && !name.empty?
+        huff_size = Hpack::Huffman.encoded_size(name)
+        if huff_size < name.bytesize
+          encode_integer(io, huff_size.to_u64, 5, 0x60_u8) # 011xxxxx (H=1)
+          Hpack::Huffman.encode(name, io)
+        else
+          encode_integer(io, name.bytesize.to_u64, 5, 0x40_u8) # 010xxxxx (H=0)
+          io.write(name.to_slice)
+        end
       else
-        encode_integer(io, name.bytesize.to_u64, 5, prefix)
+        encode_integer(io, name.bytesize.to_u64, 5, 0x40_u8)
         io.write(name.to_slice)
       end
 
-      encode_string(io, value, value_huffman)
+      encode_string(io, value, should_use_huffman?(value))
       @dynamic_table.insert(name, value)
     end
 
-    # Encode a single field line
-    private def encode_single_field(field_section : IO, name : String, value : String, type : Symbol, index : UInt64?, base : Int32, never_index : Bool)
+    private def encode_single_field(field_section : IO, name : String, value : String, type : Symbol, index : UInt64?, base : UInt64, never_index : Bool) : Nil
       case type
       when :static_indexed
-        encode_integer(field_section, index, 6, 0xC0_u8) if index
+        encode_integer(field_section, index.not_nil!, 6, 0xC0_u8)
       when :static_literal
-        encode_literal_with_name_ref(field_section, index, value, static: true, never_index: never_index) if index
+        encode_literal_with_name_ref(field_section, index.not_nil!, value, static: true, never_index: never_index)
       when :dynamic_indexed
-        encode_dynamic_indexed(field_section, index, base) if index
+        encode_dynamic_indexed(field_section, index.not_nil!, base)
       when :dynamic_literal
-        encode_dynamic_literal(field_section, index, value, base, never_index) if index
+        encode_dynamic_literal(field_section, index.not_nil!, value, base, never_index)
       when :literal
-        encode_literal_without_name_ref(field_section, IO::Memory.new, name, value, never_index: never_index)
+        encode_literal_without_name_ref(field_section, name, value, never_index: never_index)
       end
     end
 
-    # Encode dynamic indexed field
-    private def encode_dynamic_indexed(io : IO, abs_index : UInt64, base : Int32)
+    private def encode_dynamic_indexed(io : IO, abs_index : UInt64, base : UInt64) : Nil
       if abs_index >= base
-        # Post-base indexed
+        # Post-base indexed: 0001xxxx
         encode_integer(io, abs_index - base, 4, 0x10_u8)
       else
-        # Pre-base indexed
-        encode_integer(io, (base - abs_index - 1).to_u64, 6, 0x80_u8)
+        # Pre-base indexed: 10xxxxxx (relative = base - abs - 1)
+        encode_integer(io, base - abs_index - 1_u64, 6, 0x80_u8)
       end
     end
 
-    # Encode dynamic literal field
-    private def encode_dynamic_literal(io : IO, abs_index : UInt64, value : String, base : Int32, never_index : Bool)
+    private def encode_dynamic_literal(io : IO, abs_index : UInt64, value : String, base : UInt64, never_index : Bool) : Nil
       if abs_index >= base
-        # Post-base name reference
+        # Post-base name reference: 0000Nxxx
         encode_literal_with_name_ref(io, abs_index - base, value, static: false, never_index: never_index)
       else
-        # Pre-base name reference
-        relative_index = base - abs_index - 1
+        # Pre-base name reference: 01N0xxxx (relative = base - abs - 1)
+        relative_index = base - abs_index - 1_u64
         prefix = 0x40_u8
         prefix |= 0x20_u8 if never_index
-        encode_integer(io, relative_index.to_u64, 4, prefix)
+        encode_integer(io, relative_index, 4, prefix)
         encode_string(io, value, should_use_huffman?(value))
       end
     end
 
-    protected def encode_prefix(io : IO, required_insert_count : UInt64, delta_base : Int32)
-      # RFC 9204 Section 4.5.1
-      # Encode Required Insert Count
+    protected def encode_prefix(io : IO, required_insert_count : UInt64, delta_base : Int64) : Nil
       encoded_ric = encode_required_insert_count(required_insert_count)
       encode_integer(io, encoded_ric, 8)
 
-      # Delta Base (signed varint, 7-bit prefix, S bit for sign)
+      # RFC 9204 Section 4.5.1.2:
+      # S=0: Base = RIC + DeltaBase (delta_base >= 0)
+      # S=1: Base = RIC - DeltaBase - 1 (delta_base < 0, encoded value = -delta_base - 1)
       if delta_base < 0
-        # Negative delta base (S=1)
-        encode_integer(io, delta_base.abs.to_u64, 7, 0x80_u8)
+        encode_integer(io, (-delta_base - 1).to_u64, 7, 0x80_u8)
       else
-        # Positive delta base (S=0)
         encode_integer(io, delta_base.to_u64, 7, 0x00_u8)
       end
     end
 
-    # Encode Required Insert Count according to RFC 9204 Section 4.5.1.1
+    # RFC 9204 Section 4.5.1.1
     protected def encode_required_insert_count(required_insert_count : UInt64) : UInt64
       return 0_u64 if required_insert_count == 0
 
       max_entries = (@dynamic_table.max_size // 32).to_u64
       return 0_u64 if max_entries == 0
 
-      # EncInsertCount = (ReqInsertCount mod (2 × MaxEntries)) + 1
       ((required_insert_count % (2_u64 * max_entries)) + 1_u64)
     end
 
-    protected def encode_field(name : String, value : String, field_io : IO, encoder_io : IO)
-      # Try to find in static table (exact match)
-      if static_index = StaticTable.find(name, value)
-        # Indexed Field Line (static table)
-        # Pattern: 1T (T=1 for static, 0 for dynamic), 6-bit index
-        encode_integer(field_io, static_index.to_u64, 6, 0xC0_u8) # 11xxxxxx
-        return
-      end
-
-      # Try to find name in static table
-      if name_index = StaticTable.find_name(name)
-        # Literal Field Line with Name Reference (static table)
-        # Pattern: 01NT (N=0 no Huffman, T=1 static)
-        # We'll use N=1 if Huffman encoding is beneficial
-        encode_literal_with_name_ref(field_io, name_index, value, static: true)
-        return
-      end
-
-      # Try dynamic table (exact match)
-      if dynamic_index = @dynamic_table.find(name, value)
-        # Indexed Field Line (dynamic table)
-        # We need to convert absolute index to relative
-        # For simplicity in this initial implementation, use post-base indexing
-        # Pattern: 0001xxxx (post-base indexed)
-        relative_index = dynamic_index - @dynamic_table.base_index
-        encode_integer(field_io, relative_index.to_u64, 4, 0x10_u8)
-        return
-      end
-
-      # Try dynamic table (name only)
-      if name_index = @dynamic_table.find_name(name)
-        # Literal with name reference (dynamic table)
-        relative_index = name_index - @dynamic_table.base_index
-        encode_literal_with_name_ref(field_io, relative_index, value, static: false)
-        return
-      end
-
-      # Literal Field Line with Literal Name
-      # Pattern: 001N (N=Huffman bit for name)
-      encode_literal_without_name_ref(field_io, encoder_io, name, value)
-    end
-
-    protected def encode_literal_with_name_ref(io : IO, name_index : Int32 | UInt64, value : String, static : Bool, never_index : Bool = false)
-      # Literal Field Line With Name Reference
-      # RFC 9204 Section 4.5.4:
-      # Static:  01NT NNNN (N=Never Index bit 5, T=Table bit 4, NNNN=4-bit name index)
-      # Dynamic: 0100 NNNN (post-base name reference)
-      # The Huffman bit is in the value length byte, not the name byte
-
-      value_huffman = should_use_huffman?(value)
-
+    protected def encode_literal_with_name_ref(io : IO, name_index : Int32 | UInt64, value : String, static : Bool, never_index : Bool = false) : Nil
       if static
-        # Static table reference: 01NT NNNN
-        prefix = 0x40_u8                 # 0100 0000 (base pattern)
-        prefix |= 0x20_u8 if never_index # Set N bit (bit 5) if never-indexed
-        prefix |= 0x10_u8                # Set T bit (bit 4) for static table
+        prefix = 0x50_u8 # 0101xxxx (T=1)
+        prefix |= 0x20_u8 if never_index
         encode_integer(io, name_index.to_u64, 4, prefix)
       else
-        # Dynamic table reference (post-base): 0000 NHHH (N=never-index bit 3, H=3-bit index)
-        prefix = 0x00_u8
-        prefix |= 0x08_u8 if never_index # Set N bit (bit 3) if never-indexed
+        prefix = 0x00_u8 # 0000Nxxx (post-base)
+        prefix |= 0x08_u8 if never_index
         encode_integer(io, name_index.to_u64, 3, prefix)
       end
-
-      # Encode value (Huffman bit is in the value length byte)
-      encode_string(io, value, value_huffman)
+      encode_string(io, value, should_use_huffman?(value))
     end
 
-    protected def encode_literal_without_name_ref(field_io : IO, encoder_io : IO, name : String, value : String, never_index : Bool = false)
-      # Literal Field Line With Literal Name
-      # Pattern: 001N H LLL (N=Never-indexed, H=Huffman for name, LLL=3-bit name length)
+    protected def encode_literal_without_name_ref(field_io : IO, name : String, value : String, never_index : Bool = false) : Nil
+      prefix = 0x20_u8
+      prefix |= 0x10_u8 if never_index
 
-      name_huffman = should_use_huffman?(name)
-      value_huffman = should_use_huffman?(value)
-
-      prefix = 0x20_u8                  # 0010 0000
-      prefix |= 0x10_u8 if never_index  # Set N bit (bit 4)
-      prefix |= 0x08_u8 if name_huffman # Set H bit (bit 3)
-
-      # Encode name length with 3-bit prefix in the first byte
-      if name_huffman && @use_huffman
-        encoded = Hpack::Huffman.encode(name)
-        encode_integer(field_io, encoded.size.to_u64, 3, prefix)
-        field_io.write(encoded)
+      if @use_huffman && !name.empty?
+        huff_size = Hpack::Huffman.encoded_size(name)
+        if huff_size < name.bytesize
+          encode_integer(field_io, huff_size.to_u64, 3, prefix | 0x08_u8)
+          Hpack::Huffman.encode(name, field_io)
+        else
+          encode_integer(field_io, name.bytesize.to_u64, 3, prefix)
+          field_io.write(name.to_slice)
+        end
       else
         encode_integer(field_io, name.bytesize.to_u64, 3, prefix)
         field_io.write(name.to_slice)
       end
 
-      # Encode value (with H bit in value length prefix)
-      encode_string(field_io, value, value_huffman)
+      encode_string(field_io, value, should_use_huffman?(value))
     end
 
-    protected def encode_string(io : IO, str : String, use_huffman : Bool)
-      if use_huffman && @use_huffman
-        encoded = Hpack::Huffman.encode(str)
-        # H bit set (0x80) for Huffman encoding
-        encode_integer(io, encoded.size.to_u64, 7, 0x80_u8)
-        io.write(encoded)
-      else
-        # H bit not set (0x00) for literal
-        encode_integer(io, str.bytesize.to_u64, 7, 0x00_u8)
-        io.write(str.to_slice)
+    protected def encode_string(io : IO, str : String, use_huffman : Bool) : Nil
+      if use_huffman && @use_huffman && !str.empty?
+        huff_size = Hpack::Huffman.encoded_size(str)
+        if huff_size < str.bytesize
+          encode_integer(io, huff_size.to_u64, 7, 0x80_u8)
+          Hpack::Huffman.encode(str, io)
+          return
+        end
       end
+      encode_integer(io, str.bytesize.to_u64, 7, 0x00_u8)
+      io.write(str.to_slice)
     end
 
     protected def should_use_huffman?(str : String) : Bool
-      return false unless @use_huffman
-      Hpack::Huffman.should_encode?(str)
+      @use_huffman && !str.empty?
     end
 
-    # Encode an integer with N-bit prefix (RFC 9204 Section 4.1.1)
-    # This is the same as HPACK integer encoding (RFC 7541 Section 5.1)
-    protected def encode_integer(io : IO, value : UInt64, prefix_bits : Int32, prefix_byte : UInt8 = 0_u8)
+    protected def encode_integer(io : IO, value : UInt64, prefix_bits : Int32, prefix_byte : UInt8 = 0_u8) : Nil
       max_prefix = (1_u64 << prefix_bits) - 1
 
       if value < max_prefix
-        # Value fits in prefix
         io.write_byte((prefix_byte | value).to_u8)
       else
-        # Value doesn't fit, use continuation
         io.write_byte((prefix_byte | max_prefix).to_u8)
-
         remaining = value - max_prefix
         while remaining >= 128
           io.write_byte(((remaining & 0x7F) | 0x80).to_u8)
@@ -431,96 +428,33 @@ module QPACK
       end
     end
 
-    # Update dynamic table size (generates encoder instruction)
-    def update_dynamic_table_size(new_size : Int32) : Bytes
-      io = IO::Memory.new
-      # Set Dynamic Table Capacity instruction
-      # Pattern: 001XXXXX (XXXXX = capacity value)
-      encode_integer(io, new_size.to_u64, 5, 0x20_u8)
-      @dynamic_table.update_max_size(new_size)
-      io.to_slice
-    end
+    private def decode_integer(io : IO, first_byte : UInt8, prefix_bits : Int32) : UInt64
+      max_prefix = (1_u64 << prefix_bits) - 1
+      value = (first_byte & max_prefix).to_u64
+      return value if value < max_prefix
 
-    # Insert a header into the dynamic table (generates encoder instruction)
-    def insert_with_name_reference(name_index : Int32 | UInt64, value : String, static : Bool) : Bytes
-      io = IO::Memory.new
+      multiplier = 0_u64
+      bytes_read = 0
+      loop do
+        byte = io.read_byte
+        raise DecoderStreamError.new("Unexpected EOF decoding integer") if byte.nil?
 
-      value_huffman = should_use_huffman?(value)
-
-      if static
-        # Insert With Name Reference (static table)
-        # Pattern: 1T (T=1 for static), 6-bit index
-        encode_integer(io, name_index.to_u64, 6, 0xC0_u8)
-      else
-        # Insert With Name Reference (dynamic table)
-        # Pattern: 1T (T=0 for dynamic), 6-bit index
-        encode_integer(io, name_index.to_u64, 6, 0x80_u8)
-      end
-
-      # Encode value
-      encode_string(io, value, value_huffman)
-
-      # Add to our local dynamic table
-      if static
-        if entry = StaticTable.get(name_index.to_i)
-          @dynamic_table.insert(entry[0], value)
+        bytes_read += 1
+        if bytes_read > 9 || multiplier >= 63
+          raise DecoderStreamError.new("Integer encoding too long (exceeds 62 bits)")
         end
-      else
-        if entry = @dynamic_table.get(name_index.to_u64)
-          @dynamic_table.insert(entry.name, value)
+
+        low = (byte & 0x7F).to_u64
+        if low > ((MAX_INTEGER_VALUE - value) >> multiplier)
+          raise DecoderStreamError.new("Integer value exceeds maximum (#{MAX_INTEGER_VALUE})")
         end
+        value += low << multiplier
+        multiplier += 7
+
+        break if (byte & 0x80) == 0
       end
 
-      io.to_slice
-    end
-
-    # Generate a Duplicate instruction (RFC 9204 Section 4.3.4)
-    # Pattern: 000 Index(5+)
-    def duplicate(index : UInt64) : Bytes
-      io = IO::Memory.new
-
-      # Duplicate instruction: 000xxxxx (index relative to base)
-      relative_index = index - @dynamic_table.base_index
-      encode_integer(io, relative_index, 5, 0x00_u8)
-
-      # Duplicate in local table
-      if entry = @dynamic_table.get(index)
-        @dynamic_table.insert(entry.name, entry.value)
-      end
-
-      io.to_slice
-    end
-
-    # Insert a header with literal name into the dynamic table
-    def insert_with_literal_name(name : String, value : String) : Bytes
-      io = IO::Memory.new
-
-      name_huffman = should_use_huffman?(name)
-      value_huffman = should_use_huffman?(value)
-
-      # Insert With Literal Name
-      # Pattern: 01 H NameLen(5+) Name H ValueLen(7+) Value
-      # H bit (bit 5) indicates Huffman encoding for the name
-      prefix = 0x40_u8
-      prefix |= 0x20_u8 if name_huffman # Bit 5 for name Huffman
-
-      # Encode name length with 5-bit prefix
-      if name_huffman && @use_huffman
-        encoded = Hpack::Huffman.encode(name)
-        encode_integer(io, encoded.size.to_u64, 5, prefix)
-        io.write(encoded)
-      else
-        encode_integer(io, name.bytesize.to_u64, 5, prefix)
-        io.write(name.to_slice)
-      end
-
-      # Encode value (H bit goes in value length byte)
-      encode_string(io, value, value_huffman)
-
-      # Add to our local dynamic table
-      @dynamic_table.insert(name, value)
-
-      io.to_slice
+      value
     end
   end
 end

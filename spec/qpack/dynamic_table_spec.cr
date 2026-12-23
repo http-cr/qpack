@@ -85,18 +85,19 @@ describe QPACK::DynamicTable do
       table.current_size.should eq(45)
     end
 
-    it "does not insert entries larger than max size but increments insertion count" do
+    it "rejects entries larger than max size per RFC 9204 Section 3.2.2" do
       table = QPACK::DynamicTable.new(max_size: 50)
       # Entry size would be 100 + 100 + 32 = 232 bytes
       large_name = "a" * 100
       large_value = "b" * 100
 
-      index = table.insert(large_name, large_value)
+      expect_raises(QPACK::EncoderStreamError) do
+        table.insert(large_name, large_value)
+      end
 
-      index.should eq(0)
       table.size.should eq(0)
       table.current_size.should eq(0)
-      table.insertion_count.should eq(1) # Insertion count still increments
+      table.insertion_count.should eq(0)
     end
   end
 
@@ -525,18 +526,19 @@ describe QPACK::DynamicTable do
       table.insertion_count.should eq(4)
     end
 
-    it "increments even for oversized entries that aren't inserted" do
+    it "rejects oversized entries without corrupting insertion count" do
       table = QPACK::DynamicTable.new(max_size: 100)
 
-      table.insert("a", "b")             # Fits, insertion_count = 1, 34 bytes
-      table.insert("x" * 100, "y" * 100) # Too large (232 bytes), insertion_count = 2, not inserted
-      table.insert("c", "d")             # Fits, insertion_count = 3, 34 bytes
+      table.insert("a", "b") # Fits, insertion_count = 1, 34 bytes
+      expect_raises(QPACK::EncoderStreamError) do
+        table.insert("x" * 100, "y" * 100) # Too large (232 bytes)
+      end
+      table.insert("c", "d") # Fits, insertion_count = 2, 34 bytes
 
-      table.insertion_count.should eq(3)
-      table.size.should eq(2)        # Only two entries actually in table (indices 0 and 2)
-      table.get(0).should_not be_nil # First entry still there
-      table.get(1).should be_nil     # Oversized entry was never inserted
-      table.get(2).should_not be_nil # Third entry there
+      table.insertion_count.should eq(2)
+      table.size.should eq(2)
+      table.get(0).should_not be_nil
+      table.get(1).should_not be_nil
     end
 
     it "insertion count is independent of table size changes" do
@@ -624,12 +626,12 @@ describe QPACK::DynamicTable do
     it "handles max_size of 0" do
       table = QPACK::DynamicTable.new(max_size: 0)
 
-      index = table.insert("name", "value")
+      expect_raises(QPACK::EncoderStreamError) do
+        table.insert("name", "value")
+      end
 
-      # Entry shouldn't be stored but insertion count increments
       table.size.should eq(0)
-      table.insertion_count.should eq(1)
-      table.get(index).should be_nil
+      table.insertion_count.should eq(0)
     end
 
     it "handles inserting many entries" do

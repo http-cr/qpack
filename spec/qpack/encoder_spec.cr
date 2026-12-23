@@ -5,7 +5,7 @@ describe QPACK::Encoder do
     it "encodes headers using static table indexed representation" do
       encoder = QPACK::Encoder.new
 
-      headers = HTTP::Headers.new
+      headers = QPACK::Headers.new
       headers[":method"] = "GET"
       headers[":path"] = "/"
 
@@ -45,7 +45,7 @@ describe QPACK::Encoder do
     it "encodes common HTTP/3 request headers" do
       encoder = QPACK::Encoder.new
 
-      headers = HTTP::Headers.new
+      headers = QPACK::Headers.new
       headers[":method"] = "GET"
       headers[":scheme"] = "https"
       headers[":authority"] = "www.example.com"
@@ -60,7 +60,7 @@ describe QPACK::Encoder do
     it "encodes common HTTP/3 response headers" do
       encoder = QPACK::Encoder.new
 
-      headers = HTTP::Headers.new
+      headers = QPACK::Headers.new
       headers[":status"] = "200"
       headers["content-type"] = "application/json"
 
@@ -98,9 +98,9 @@ describe QPACK::Encoder do
 
   describe "#update_dynamic_table_size" do
     it "generates set dynamic table capacity instruction" do
-      encoder = QPACK::Encoder.new
+      encoder = QPACK::Encoder.new(max_table_size: 8192)
 
-      instruction = encoder.update_dynamic_table_size(8192)
+      instruction = encoder.update_dynamic_table_size(2048)
 
       instruction.size.should be > 0
       # First byte should start with 001 pattern
@@ -108,13 +108,13 @@ describe QPACK::Encoder do
     end
 
     it "updates the encoder's dynamic table" do
-      encoder = QPACK::Encoder.new(max_table_size: 4096)
-
-      encoder.dynamic_table.max_size.should eq(4096)
-
-      encoder.update_dynamic_table_size(8192)
+      encoder = QPACK::Encoder.new(max_table_size: 8192)
 
       encoder.dynamic_table.max_size.should eq(8192)
+
+      encoder.update_dynamic_table_size(2048)
+
+      encoder.dynamic_table.max_size.should eq(2048)
     end
   end
 
@@ -218,7 +218,7 @@ describe QPACK::Encoder do
     it "encodes a complete HTTP/3 request" do
       encoder = QPACK::Encoder.new
 
-      headers = HTTP::Headers.new
+      headers = QPACK::Headers.new
       headers[":method"] = "POST"
       headers[":scheme"] = "https"
       headers[":authority"] = "api.example.com"
@@ -239,7 +239,7 @@ describe QPACK::Encoder do
     it "encodes a complete HTTP/3 response" do
       encoder = QPACK::Encoder.new
 
-      headers = HTTP::Headers.new
+      headers = QPACK::Headers.new
       headers[":status"] = "200"
       headers["content-type"] = "text/html; charset=utf-8"
       headers["cache-control"] = "max-age=0"

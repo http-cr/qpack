@@ -1,4 +1,5 @@
 require "./qpack/errors"
+require "./qpack/headers"
 require "./qpack/static_table"
 require "./qpack/dynamic_table"
 require "./qpack/encoder"

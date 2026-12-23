@@ -230,24 +230,17 @@ describe QPACK::Decoder do
     end
 
     it "processes set dynamic table capacity" do
-      decoder = QPACK::Decoder.new
+      decoder = QPACK::Decoder.new(max_table_size: 16384)
 
-      # Set Dynamic Table Capacity
-      # Pattern: 001XXXXX (capacity value)
+      # Set Dynamic Table Capacity to 8192 (within max_table_size 16384)
+      # 8192 - 31 = 8161 = 0x61 + 63*128 -> 0xE1, 0x3F
       io = IO::Memory.new
-      # Capacity 8192 = 0x2000 needs more than 5 bits
-      # 8192 = 10000000000000 (14 bits)
-      # With 5-bit prefix: max=31, so continuation needed
-      # 8192 - 31 = 8161 = 0x1FE1
-      io.write_byte(0x3F) # 00111111 = 001 prefix + 11111 (31, max prefix)
-      # Continuation bytes for 8161
-      io.write_byte(0xE1) # 11100001 = 0x61 with continuation bit
-      io.write_byte(0x7F) # 01111111 = 127
+      io.write_byte(0x3F)
+      io.write_byte(0xE1)
+      io.write_byte(0x3F)
 
       decoder.process_encoder_instructions(io.to_slice)
-
-      # Note: The actual value calculation is complex, but table should update
-      # This test verifies the instruction is processed without error
+      decoder.dynamic_table.max_size.should eq(8192)
     end
 
     it "processes duplicate instruction" do
@@ -301,7 +294,7 @@ describe QPACK::Decoder do
       encoder = QPACK::Encoder.new
       decoder = QPACK::Decoder.new
 
-      original = HTTP::Headers.new
+      original = QPACK::Headers.new
       original[":method"] = "GET"
       original[":path"] = "/"
       original[":scheme"] = "https"
@@ -329,7 +322,7 @@ describe QPACK::Decoder do
       encoder = QPACK::Encoder.new
       decoder = QPACK::Decoder.new
 
-      original = HTTP::Headers.new
+      original = QPACK::Headers.new
       original[":method"] = "POST"
       original[":authority"] = "api.example.com"
       original["content-type"] = "application/json"
@@ -383,7 +376,7 @@ describe QPACK::Decoder do
       encoder = QPACK::Encoder.new
       decoder = QPACK::Decoder.new
 
-      request = HTTP::Headers.new
+      request = QPACK::Headers.new
       request[":method"] = "GET"
       request[":scheme"] = "https"
       request[":authority"] = "www.example.com"
@@ -416,7 +409,7 @@ describe QPACK::Decoder do
       encoder = QPACK::Encoder.new
       decoder = QPACK::Decoder.new
 
-      response = HTTP::Headers.new
+      response = QPACK::Headers.new
       response[":status"] = "200"
       response["content-type"] = "text/html; charset=utf-8"
       response["content-length"] = "1234"
@@ -503,9 +496,8 @@ describe QPACK::Decoder do
       io.write_byte(0x00) # RIC
       # Missing Base and everything else
 
-      expect_raises(IO::EOFError) do
-        result = decoder.decode(io.to_slice)
-        result.headers
+      expect_raises(QPACK::DecompressionError) do
+        decoder.decode(io.to_slice)
       end
     end
   end

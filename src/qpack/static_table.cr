@@ -1,14 +1,11 @@
 # QPACK static table as defined in RFC 9204 Appendix A
 #
-# The static table consists of 99 entries that are predefined
-# and available to both encoder and decoder.
-#
-# Each entry consists of a name and optional value.
-# Indices are 0-based in the array but 1-based in the protocol.
+# The static table consists of 99 entries (0-based indices 0..98)
+# predefined and available to both encoder and decoder.
 
 module QPACK
   STATIC_TABLE = [
-    # Index 0 (protocol index 1)
+    # Index 0
     {":authority", ""},
     {":path", "/"},
     {"age", "0"},
@@ -129,46 +126,48 @@ module QPACK
     {"x-frame-options", "sameorigin"},
   ]
 
-  # Helper class to work with the static table
   module StaticTable
-    # Get entry by index (both array index and protocol index are 0-based in QPACK)
+    private EXACT_INDEX = begin
+      map = Hash(Tuple(String, String), Int32).new(initial_capacity: STATIC_TABLE.size)
+      STATIC_TABLE.each_with_index do |entry, i|
+        map[entry] = i unless map.has_key?(entry)
+      end
+      map
+    end
+
+    private NAME_INDEX = begin
+      map = Hash(String, Int32).new(initial_capacity: STATIC_TABLE.size)
+      STATIC_TABLE.each_with_index do |entry, i|
+        map[entry[0]] = i unless map.has_key?(entry[0])
+      end
+      map
+    end
+
     def self.[](index : Int) : {String, String}
       STATIC_TABLE[index]
     end
 
-    # Get entry by protocol index (0-based in QPACK, unlike HPACK which is 1-based)
     def self.get(index : Int) : {String, String}?
       return nil if index < 0 || index >= STATIC_TABLE.size
-      STATIC_TABLE[index]
+      STATIC_TABLE.unsafe_fetch(index)
     end
 
-    # Find index of an entry (returns protocol index 0-based, or nil if not found)
     def self.find(name : String, value : String) : Int32?
-      STATIC_TABLE.each_with_index do |(n, v), i|
-        return i if n == name && v == value
-      end
-      nil
+      EXACT_INDEX[{name, value}]?
     end
 
-    # Find index by name only (returns protocol index 0-based, or nil if not found)
-    # If multiple entries exist with the same name, returns the first one
     def self.find_name(name : String) : Int32?
-      STATIC_TABLE.each_with_index do |(n, v), i|
-        return i if n == name
-      end
-      nil
+      NAME_INDEX[name]?
     end
 
-    # Find all indices with a given name (returns protocol indices 0-based)
     def self.find_all_by_name(name : String) : Array(Int32)
       indices = [] of Int32
-      STATIC_TABLE.each_with_index do |(n, v), i|
+      STATIC_TABLE.each_with_index do |(n, _v), i|
         indices << i if n == name
       end
       indices
     end
 
-    # Total number of entries
     def self.size : Int32
       STATIC_TABLE.size
     end

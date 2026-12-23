@@ -119,7 +119,7 @@ describe "QPACK Error Handling" do
       result.success?.should be_false
       error = result.error
       error.should_not be_nil
-      error.should contain("Name literal length") if error
+      error.should contain("String literal length") if error
       error.should contain("exceeds maximum") if error
     end
 
@@ -175,18 +175,15 @@ describe "QPACK Error Handling" do
   end
 
   describe "DynamicTable with zero capacity" do
-    it "does not insert entries when capacity is zero" do
+    it "raises EncoderStreamError when inserting into zero capacity table (RFC 9204 Section 3.2.2)" do
       table = QPACK::DynamicTable.new(max_size: 0)
 
-      # Try to insert an entry
-      index = table.insert("x-custom", "value")
+      expect_raises(QPACK::EncoderStreamError) do
+        table.insert("x-custom", "value")
+      end
 
-      # Entry should not be in table
       table.size.should eq(0)
-      table.get(index).should be_nil
-
-      # But insertion count should still increment
-      table.insertion_count.should eq(1)
+      table.insertion_count.should eq(0)
     end
   end
 
