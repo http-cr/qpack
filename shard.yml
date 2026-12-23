@@ -1,6 +1,9 @@
 name: qpack
 version: 0.1.0
 
+description: |
+  QPACK: Field Compression for HTTP/3 (RFC 9204) implementation in Crystal.
+
 authors:
   - Stephen Belanger <admin@stephenbelanger.com>
 
@@ -10,4 +13,4 @@ license: MIT
 
 dependencies:
   hpack:
-    github: Sequins-dev/hpack
+    github: http-cr/hpack

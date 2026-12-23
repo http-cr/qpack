@@ -11,7 +11,7 @@ describe "RFC 9204 Appendix B Compliance Vectors" do
     result = decoder.decode(wire, stream_id: 0_u64)
     result.success?.should be_true
     result.required_insert_count.should eq(0_u64)
-    result.headers.not_nil!.to_a.should eq([{":path", "/index.html"}])
+    result.headers.try(&.to_a).should eq([{":path", "/index.html"}])
   end
 
   it "B.2 Dynamic Table (Insert, Stream 4, Section Ack, Duplicate, Stream 8)" do
@@ -35,7 +35,7 @@ describe "RFC 9204 Appendix B Compliance Vectors" do
     res4 = decoder.decode(stream4_wire, stream_id: 4_u64)
     res4.success?.should be_true
     res4.required_insert_count.should eq(2_u64)
-    res4.headers.not_nil!.to_a.should eq([
+    res4.headers.try(&.to_a).should eq([
       {":authority", "www.example.com"},
       {":path", "/sample/path"},
     ])
@@ -76,7 +76,7 @@ describe "RFC 9204 Appendix B Compliance Vectors" do
     # RFC 9204: RIC=0 is ALWAYS valid regardless of known_received_count!
     res = decoder.decode("0000d1".hexbytes, stream_id: 12_u64) # static index 17 = :method GET
     res.success?.should be_true
-    res.headers.not_nil!.to_a.should eq([{":method", "GET"}])
+    res.headers.try(&.to_a).should eq([{":method", "GET"}])
   end
 
   it "handles post-base literal with Never-Index bit N=1 (0000 1xxx)" do
@@ -88,7 +88,7 @@ describe "RFC 9204 Appendix B Compliance Vectors" do
     wire = "02800806736563726574".hexbytes
     res = decoder.decode(wire, stream_id: 0_u64)
     res.success?.should be_true
-    res.headers.not_nil!.to_a.should eq([{"custom-key", "secret"}])
+    res.headers.try(&.to_a).should eq([{"custom-key", "secret"}])
   end
 
   it "processes decoder stream instructions on Encoder (Section Ack, Cancel, Increment)" do
@@ -107,7 +107,7 @@ describe "RFC 9204 Appendix B Compliance Vectors" do
     decoder.process_encoder_instructions(enc_instr)
     res = decoder.decode(field_section, stream_id: 4_u64)
     res.success?.should be_true
-    res.headers.not_nil!.to_a.should eq([{":method", "GET"}, {"x-trace-id", "abc-123"}])
+    res.headers.try(&.to_a).should eq([{":method", "GET"}, {"x-trace-id", "abc-123"}])
 
     # Feed Section Acknowledgment back to encoder
     ack = decoder.section_acknowledgment(4_u64)

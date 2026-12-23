@@ -99,7 +99,7 @@ module QPACK
       field_section = IO::Memory.new
 
       min_pinned = oldest_referenced_index
-      can_block = !at_blocked_limit? || (stream_id && @blocked_streams.includes?(stream_id))
+      can_block = can_block_stream?(stream_id)
 
       # First pass: plan encodings and perform dynamic table insertions where beneficial
       planned = Array(Tuple(String, String, Symbol, UInt64?)).new
@@ -109,75 +109,28 @@ module QPACK
       headers.each do |raw_name, value|
         name = ascii_downcase(raw_name)
         never_index = NEVER_INDEXED_HEADERS.includes?(name)
+        effective_pinned = min_optional(min_pinned, min_ref_in_section)
+        type, index, ref_idx = plan_field(name, value, never_index, encoder_instructions, can_block, effective_pinned)
 
-        if static_idx = StaticTable.find(name, value)
-          planned << {name, value, :static_indexed, static_idx.to_u64}
-          next
-        end
-
-        if @use_dynamic_table && @dynamic_table.max_size > 0 && !never_index
-          # Check existing dynamic table exact match
-          if dyn_idx = @dynamic_table.find(name, value)
-            if dyn_idx + 1 <= @known_received_count || can_block
-              planned << {name, value, :dynamic_indexed, dyn_idx}
-              largest_reference = dyn_idx + 1 if dyn_idx + 1 > largest_reference
-              min_ref_in_section = min_ref_in_section ? Math.min(min_ref_in_section, dyn_idx) : dyn_idx
-              next
-            end
-          end
-
-          # Consider inserting into dynamic table if it fits and won't evict pinned entries
-          # (including entries already referenced earlier in THIS field section!)
-          effective_pinned = if mp = min_pinned
-                               min_ref_in_section ? Math.min(mp, min_ref_in_section) : mp
-                             else
-                               min_ref_in_section
-                             end
-          entry_size = name.bytesize + value.bytesize + 32
-          if can_block && entry_size <= @dynamic_table.max_size // 2 &&
-             @dynamic_table.can_insert?(entry_size, effective_pinned)
-            inserted_idx = if static_name_idx = StaticTable.find_name(name)
-                             insert_with_static_name(encoder_instructions, static_name_idx, value)
-                           else
-                             insert_with_literal_name_internal(encoder_instructions, name, value)
-                           end
-            planned << {name, value, :dynamic_indexed, inserted_idx}
-            largest_reference = inserted_idx + 1 if inserted_idx + 1 > largest_reference
-            min_ref_in_section = min_ref_in_section ? Math.min(min_ref_in_section, inserted_idx) : inserted_idx
-            next
-          end
-        end
-
-        # Fallback to static name ref, dynamic name ref, or full literal
-        if static_name_idx = StaticTable.find_name(name)
-          planned << {name, value, :static_literal, static_name_idx.to_u64}
-        elsif @use_dynamic_table && !never_index && (dyn_name_idx = @dynamic_table.find_name(name)) &&
-              (dyn_name_idx + 1 <= @known_received_count || can_block)
-          planned << {name, value, :dynamic_literal, dyn_name_idx}
-          largest_reference = dyn_name_idx + 1 if dyn_name_idx + 1 > largest_reference
-          min_ref_in_section = min_ref_in_section ? Math.min(min_ref_in_section, dyn_name_idx) : dyn_name_idx
-        else
-          planned << {name, value, :literal, nil}
+        planned << {name, value, type, index}
+        if ref_idx
+          largest_reference = ref_idx + 1 if ref_idx + 1 > largest_reference
+          min_ref_in_section = min_optional(min_ref_in_section, ref_idx)
         end
       end
 
       required_insert_count = largest_reference
       base = required_insert_count
-      delta_base = 0_i64
       blocks = required_insert_count > @known_received_count
 
-      encode_prefix(field_section, required_insert_count, delta_base)
+      encode_prefix(field_section, required_insert_count, 0_i64)
 
       planned.each do |name, value, type, index|
         never_index = NEVER_INDEXED_HEADERS.includes?(name)
         encode_single_field(field_section, name, value, type, index, base, never_index)
       end
 
-      if stream_id && required_insert_count > 0
-        sections = (@unacked_sections[stream_id] ||= Array(Tuple(UInt64, UInt64?)).new)
-        sections << {required_insert_count, min_ref_in_section}
-        @blocked_streams.add(stream_id) if blocks
-      end
+      record_unacked_section(stream_id, required_insert_count, min_ref_in_section, blocks)
 
       {field_section.to_slice, encoder_instructions.to_slice, required_insert_count, blocks}
     end
@@ -267,10 +220,77 @@ module QPACK
       @blocked_streams.size >= @max_blocked_streams
     end
 
+    private def can_block_stream?(stream_id : UInt64?) : Bool
+      !at_blocked_limit? || (!stream_id.nil? && @blocked_streams.includes?(stream_id))
+    end
+
+    private def min_optional(first : UInt64?, second : UInt64?) : UInt64?
+      if first && second
+        Math.min(first, second)
+      else
+        first || second
+      end
+    end
+
+    private def record_unacked_section(stream_id : UInt64?, required_insert_count : UInt64, min_ref_in_section : UInt64?, blocks : Bool) : Nil
+      return unless stream_id && required_insert_count > 0
+      sections = (@unacked_sections[stream_id] ||= Array(Tuple(UInt64, UInt64?)).new)
+      sections << {required_insert_count, min_ref_in_section}
+      @blocked_streams.add(stream_id) if blocks
+    end
+
+    private def plan_field(name : String, value : String, never_index : Bool, encoder_instructions : IO, can_block : Bool, effective_pinned : UInt64?) : {Symbol, UInt64?, UInt64?}
+      if static_idx = StaticTable.find(name, value)
+        return {:static_indexed, static_idx.to_u64, nil}
+      end
+
+      if @use_dynamic_table && @dynamic_table.max_size > 0 && !never_index
+        if dyn_idx = plan_dynamic_field(name, value, encoder_instructions, can_block, effective_pinned)
+          return {:dynamic_indexed, dyn_idx, dyn_idx}
+        end
+      end
+
+      plan_fallback_field(name, never_index, can_block)
+    end
+
+    private def plan_dynamic_field(name : String, value : String, encoder_instructions : IO, can_block : Bool, effective_pinned : UInt64?) : UInt64?
+      # Check existing dynamic table exact match
+      if dyn_idx = @dynamic_table.find(name, value)
+        return dyn_idx if dyn_idx + 1 <= @known_received_count || can_block
+      end
+
+      # Consider inserting into dynamic table if it fits and won't evict pinned entries
+      entry_size = name.bytesize + value.bytesize + 32
+      return nil unless can_block && entry_size <= @dynamic_table.max_size // 2 &&
+                        @dynamic_table.can_insert?(entry_size, effective_pinned)
+
+      if static_name_idx = StaticTable.find_name(name)
+        insert_with_static_name(encoder_instructions, static_name_idx, value)
+      else
+        insert_with_literal_name_internal(encoder_instructions, name, value)
+      end
+    end
+
+    private def plan_fallback_field(name : String, never_index : Bool, can_block : Bool) : {Symbol, UInt64?, UInt64?}
+      if static_name_idx = StaticTable.find_name(name)
+        return {:static_literal, static_name_idx.to_u64, nil}
+      end
+
+      if @use_dynamic_table && !never_index
+        if dyn_name_idx = @dynamic_table.find_name(name)
+          if dyn_name_idx + 1 <= @known_received_count || can_block
+            return {:dynamic_literal, dyn_name_idx, dyn_name_idx}
+          end
+        end
+      end
+
+      {:literal, nil, nil}
+    end
+
     private def ascii_downcase(str : String) : String
       needs_downcase = false
-      str.each_byte do |b|
-        if b >= 'A'.ord && b <= 'Z'.ord
+      str.each_byte do |byte|
+        if byte >= 'A'.ord && byte <= 'Z'.ord
           needs_downcase = true
           break
         end
@@ -305,17 +325,20 @@ module QPACK
     end
 
     private def encode_single_field(field_section : IO, name : String, value : String, type : Symbol, index : UInt64?, base : UInt64, never_index : Bool) : Nil
+      if type == :literal || index.nil?
+        encode_literal_without_name_ref(field_section, name, value, never_index: never_index)
+        return
+      end
+
       case type
       when :static_indexed
-        encode_integer(field_section, index.not_nil!, 6, 0xC0_u8)
+        encode_integer(field_section, index, 6, 0xC0_u8)
       when :static_literal
-        encode_literal_with_name_ref(field_section, index.not_nil!, value, static: true, never_index: never_index)
+        encode_literal_with_name_ref(field_section, index, value, static: true, never_index: never_index)
       when :dynamic_indexed
-        encode_dynamic_indexed(field_section, index.not_nil!, base)
+        encode_dynamic_indexed(field_section, index, base)
       when :dynamic_literal
-        encode_dynamic_literal(field_section, index.not_nil!, value, base, never_index)
-      when :literal
-        encode_literal_without_name_ref(field_section, name, value, never_index: never_index)
+        encode_dynamic_literal(field_section, index, value, base, never_index)
       end
     end
 

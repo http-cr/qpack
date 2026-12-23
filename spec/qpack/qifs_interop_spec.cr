@@ -107,7 +107,7 @@ describe "External Validation: qpackers/qifs (QPACK Offline Interop)" do
           decoder.process_encoder_instructions(enc_instr) unless enc_instr.empty?
           res = decoder.decode(fs, stream_id: stream_id)
           res.success?.should be_true, "Failed decoding #{File.basename(qif_path)} block #{idx}: #{res.error}"
-          res.headers.not_nil!.to_a.should eq(block)
+          res.headers.try(&.to_a).should eq(block)
           if ric > 0
             ack = decoder.section_acknowledgment(stream_id)
             encoder.process_decoder_instructions(ack)

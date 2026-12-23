@@ -84,38 +84,11 @@ module QPACK
 
       # Check if we need to block this stream
       if required_insert_count > @dynamic_table.insertion_count
-        if stream_id
-          already_blocked = stream_blocked?(stream_id)
-          if !already_blocked && blocked_stream_count >= @max_blocked_streams
-            raise DecompressionError.new("Maximum blocked streams (#{@max_blocked_streams}) exceeded")
-          end
-          @stream_states[stream_id] = StreamState.new(
-            required_insert_count: required_insert_count,
-            blocked: true,
-            pending_headers: field_section
-          )
-        end
-
-        return DecodeResult.new(
-          headers: nil,
-          blocked: true,
-          required_insert_count: required_insert_count
-        )
+        return block_stream(stream_id, field_section, required_insert_count)
       end
 
-      headers = Headers.new
-      largest_reference = 0_u64
-
       begin
-        while io.pos < io.size
-          ref = decode_field_line(io, headers, base, required_insert_count)
-          largest_reference = ref if ref > largest_reference
-        end
-
-        # RFC 9204 Section 4.5.1: Required Insert Count MUST equal largest referenced dynamic index + 1 (or 0 if none)
-        if required_insert_count != largest_reference
-          raise DecompressionError.new("Required Insert Count (#{required_insert_count}) does not match largest reference (#{largest_reference})")
-        end
+        headers = decode_field_lines(io, base, required_insert_count)
 
         @known_received_count = required_insert_count if required_insert_count > @known_received_count
 
@@ -148,6 +121,43 @@ module QPACK
       end
     end
 
+    private def block_stream(stream_id : UInt64?, field_section : Bytes, required_insert_count : UInt64) : DecodeResult
+      if stream_id
+        already_blocked = stream_blocked?(stream_id)
+        if !already_blocked && blocked_stream_count >= @max_blocked_streams
+          raise DecompressionError.new("Maximum blocked streams (#{@max_blocked_streams}) exceeded")
+        end
+        @stream_states[stream_id] = StreamState.new(
+          required_insert_count: required_insert_count,
+          blocked: true,
+          pending_headers: field_section
+        )
+      end
+
+      DecodeResult.new(
+        headers: nil,
+        blocked: true,
+        required_insert_count: required_insert_count
+      )
+    end
+
+    private def decode_field_lines(io : IO::Memory, base : UInt64, required_insert_count : UInt64) : Headers
+      headers = Headers.new
+      largest_reference = 0_u64
+
+      while io.pos < io.size
+        ref = decode_field_line(io, headers, base, required_insert_count)
+        largest_reference = ref if ref > largest_reference
+      end
+
+      # RFC 9204 Section 4.5.1: Required Insert Count MUST equal largest referenced dynamic index + 1 (or 0 if none)
+      if required_insert_count != largest_reference
+        raise DecompressionError.new("Required Insert Count (#{required_insert_count}) does not match largest reference (#{largest_reference})")
+      end
+
+      headers
+    end
+
     # Try to unblock blocked streams after dynamic table update
     def try_unblock_streams : Array({UInt64, HeaderList})
       unblocked = Array({UInt64, HeaderList}).new
@@ -174,36 +184,36 @@ module QPACK
       while io.pos < io.size
         first_byte = io.read_byte
         break if first_byte.nil?
-
-        if (first_byte & 0x80) == 0x80
-          # Insert With Name Reference: 1T NameIndex(6+)
-          process_insert_with_name_reference(io, first_byte)
-          table_modified = true
-        elsif (first_byte & 0xC0) == 0x40
-          # Insert With Literal Name: 01 H NameLen(5+)
-          process_insert_with_literal_name(io, first_byte)
-          table_modified = true
-        elsif (first_byte & 0xE0) == 0x20
-          # Set Dynamic Table Capacity: 001 Capacity(5+)
-          process_set_dynamic_table_capacity(io, first_byte)
-        else
-          # Duplicate: 000 Index(5+)
-          process_duplicate(io, first_byte)
-          table_modified = true
-        end
+        table_modified = true if dispatch_encoder_instruction(io, first_byte)
       end
 
       @known_received_count = @dynamic_table.insertion_count if @dynamic_table.insertion_count > @known_received_count
 
-      if table_modified
-        try_unblock_streams
-      else
-        Array({UInt64, HeaderList}).new
-      end
+      table_modified ? try_unblock_streams : Array({UInt64, HeaderList}).new
     rescue ex : Hpack::HuffmanError
       raise EncoderStreamError.new("Huffman decoding error on encoder stream: #{ex.message}", cause: ex)
     rescue ex : LimitError
       raise EncoderStreamError.new(ex.message || "Limit exceeded on encoder stream", cause: ex)
+    end
+
+    private def dispatch_encoder_instruction(io : IO::Memory, first_byte : UInt8) : Bool
+      if (first_byte & 0x80) == 0x80
+        # Insert With Name Reference: 1T NameIndex(6+)
+        process_insert_with_name_reference(io, first_byte)
+        true
+      elsif (first_byte & 0xC0) == 0x40
+        # Insert With Literal Name: 01 H NameLen(5+)
+        process_insert_with_literal_name(io, first_byte)
+        true
+      elsif (first_byte & 0xE0) == 0x20
+        # Set Dynamic Table Capacity: 001 Capacity(5+)
+        process_set_dynamic_table_capacity(io, first_byte)
+        false
+      else
+        # Duplicate: 000 Index(5+)
+        process_duplicate(io, first_byte)
+        true
+      end
     end
 
     # Generate Section Acknowledgment instruction (RFC 9204 Section 4.4.1): 1 StreamID(7+)
