@@ -184,7 +184,7 @@ module QPACK
     # QPACK::StaticTable.get(-1) # => nil
     # ```
     def self.get(index : Int) : {String, String}?
-      return nil if index < 0 || index >= STATIC_TABLE.size
+      return if index < 0 || index >= STATIC_TABLE.size
       STATIC_TABLE.unsafe_fetch(index)
     end
 
@@ -220,8 +220,8 @@ module QPACK
     # ```
     def self.find_all_by_name(name : String) : Array(Int32)
       indices = [] of Int32
-      STATIC_TABLE.each_with_index do |(n, _v), i|
-        indices << i if n == name
+      STATIC_TABLE.each_with_index do |(entry_name, _), index|
+        indices << index if entry_name == name
       end
       indices
     end

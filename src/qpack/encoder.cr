@@ -436,8 +436,8 @@ module QPACK
 
       # Consider inserting into dynamic table if it fits and won't evict pinned entries
       entry_size = name.bytesize + value.bytesize + 32
-      return nil unless can_block && entry_size <= @dynamic_table.max_size // 2 &&
-                        @dynamic_table.can_insert?(entry_size, effective_pinned)
+      return unless can_block && entry_size <= @dynamic_table.max_size // 2 &&
+                    @dynamic_table.can_insert?(entry_size, effective_pinned)
 
       if static_name_idx = StaticTable.find_name(name)
         insert_with_static_name(encoder_instructions, static_name_idx, value)

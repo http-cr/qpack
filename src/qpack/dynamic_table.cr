@@ -154,11 +154,11 @@ module QPACK
     # table.get(99_u64)           # => nil
     # ```
     def get(absolute_index : UInt64) : DynamicTableEntry?
-      return nil if absolute_index >= @insertion_count
-      return nil if absolute_index < @base_index
+      return if absolute_index >= @insertion_count
+      return if absolute_index < @base_index
 
       offset = (absolute_index - @base_index).to_i
-      return nil if offset < 0 || offset >= @entries.size
+      return if offset < 0 || offset >= @entries.size
       @entries[offset]
     end
 

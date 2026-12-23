@@ -176,7 +176,7 @@ module QPACK
       # ```
       def to_http_headers : HTTP::Headers?
         list = @headers
-        return nil unless list
+        return unless list
         http_headers = HTTP::Headers.new
         list.each do |name, value|
           next if name.starts_with?(':')
