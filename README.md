@@ -1,291 +1,194 @@
 # QPACK
 
-QPACK: Field Compression for HTTP/3 (RFC 9204) implementation in Crystal.
+Field compression for HTTP/3 ([RFC 9204](https://www.rfc-editor.org/rfc/rfc9204.html)) in Crystal.
 
-## Overview
+- Complete encoder and decoder: static and dynamic table, Huffman coding, blocked streams,
+  acknowledgments, never-indexed fields.
+- Safe by default: bounded memory whatever the peer does, a limit on decompressed size, literals
+  for credentials.
+- Compresses about as well as [ls-qpack](https://github.com/litespeedtech/ls-qpack), against which
+  it is tested in both directions.
+- May be used from many fibers and threads at once.
 
-QPACK is a header compression format designed for HTTP/3. Unlike HPACK (used in HTTP/2), QPACK is specifically designed to work with the out-of-order delivery characteristics of QUIC streams.
-
-This implementation is compliant with [RFC 9204](https://www.rfc-editor.org/rfc/rfc9204.html) and validated against the RFC 9204 Appendix B test vectors and the IETF QPACK offline interop suite (`qpackers/qifs`).
+It has no I/O of its own: an HTTP/3 implementation moves the bytes.
 
 ## Installation
 
-1. Add the dependency to your `shard.yml`:
+Add this to your `shard.yml` and run `shards install`:
 
-   ```yaml
-   dependencies:
-     qpack:
-       github: http-cr/qpack
-   ```
+```yaml
+dependencies:
+  qpack:
+    github: http-cr/qpack
+```
 
-2. Run `shards install`
+Crystal 1.22 or later is required.
 
 ## Usage
 
-### Basic Encoding/Decoding
+Each endpoint of a connection has an encoder for what it sends and a decoder for what it receives.
+Both also produce *instructions* for the peer, to be sent on two dedicated unidirectional streams.
 
 ```crystal
 require "qpack"
 
-# Create encoder and decoder
-encoder = QPACK::Encoder.new
-decoder = QPACK::Decoder.new
+# From the SETTINGS frame of the peer, unmodified. `capacity` is how much
+# memory we spend on the table, even if the peer would allow more.
+encoder = QPACK::Encoder.new(max_table_capacity: 65_536, max_blocked_streams: 100, capacity: 4096)
 
-# Encode headers (QPACK::Headers preserves order, pseudo-headers, and duplicates)
+# What the peer announced in that frame.
+decoder = QPACK::Decoder.new(max_table_capacity: 65_536, max_blocked_streams: 100, max_field_section_size: 16_384)
+
 headers = QPACK::Headers.new
-headers.add(":method", "GET")
-headers.add(":scheme", "https")
-headers.add(":authority", "www.example.com")
-headers.add(":path", "/")
+headers.add(":method", "GET").add(":path", "/").add("x-custom", "value")
+headers.add("x-api-key", "secret", never_index: true)
 
-field_section, encoder_instructions, ric, blocks = encoder.encode(headers)
+# Sender: instructions go on the QPACK encoder stream, the section is the
+# payload of a HEADERS frame on stream 0.
+section = encoder.encode(0, headers)
+encoder_stream = IO::Memory.new
+encoder.write_instructions(encoder_stream)
 
-# Process encoder instructions
-decoder.process_encoder_instructions(encoder_instructions)
+# Receiver.
+decoder.process_encoder_instructions(encoder_stream.to_slice)
+decoder.decode(0, section) # => headers
 
-# Decode headers
-result = decoder.decode(field_section)
+# Receiver: acknowledgments go on the QPACK decoder stream.
+decoder_stream = IO::Memory.new
+decoder.write_instructions(decoder_stream)
 
-if result.success? && (decoded_headers = result.headers)
-  puts decoded_headers[":method"] # => "GET"
-end
+# Sender.
+encoder.process_decoder_instructions(decoder_stream.to_slice)
+encoder.outstanding_section_count # => 0
 ```
 
-### With Stream Blocking
+Clients can send requests before they know the settings of the server. Create the encoder without
+any, and call `Encoder#apply_settings` later. Until then only the static table is used.
+
+### Blocked sections
+
+QUIC may deliver a field section before the instructions it depends on. `Decoder#decode` then
+returns a `QPACK::BlockedSection`. Wait for it in the fiber that handles the stream, while another
+fiber reads the encoder stream:
 
 ```crystal
-encoder = QPACK::Encoder.new(max_blocked_streams: 16)
-decoder = QPACK::Decoder.new
+encoder = QPACK::Encoder.new(max_table_capacity: 4096, max_blocked_streams: 100)
+decoder = QPACK::Decoder.new(max_table_capacity: 4096, max_blocked_streams: 100)
+section = encoder.encode(0, QPACK::Headers.new([{"x-custom", "value"}]))
 
-# Encode with stream ID
-stream_id = 1_u64
-field, instr, ric, blocks = encoder.encode(headers, stream_id)
-
-# Decode may block if dynamic table entries aren't available yet
-result = decoder.decode(field, stream_id)
-
-if result.blocked?
-  # Stream is blocked waiting for dynamic table updates
-  puts "Stream #{stream_id} blocked, waiting for RIC #{result.required_insert_count}"
-
-  # Later, when encoder instructions arrive...
-  unblocked = decoder.process_encoder_instructions(instr)
-
-  unblocked.each do |sid, unblocked_headers|
-    puts "Stream #{sid} unblocked with headers: #{unblocked_headers}"
+# The fiber that reads the encoder stream. The bytes may be split anywhere.
+spawn do
+  encoder.take_instructions.each do |byte|
+    decoder.process_encoder_instructions(Bytes[byte])
   end
 end
+
+headers =
+  case result = decoder.decode(0, section)
+  in QPACK::Headers        then result
+  in QPACK::BlockedSection then result.wait(timeout: 10.seconds)
+  end
+headers["x-custom"] # => "value"
 ```
 
-### Dynamic Table Management
+Without a fiber per stream, use the return value of `process_encoder_instructions`, which lists the
+sections that have just become ready.
 
-```crystal
-# Configure dynamic table size
-encoder = QPACK::Encoder.new(max_table_size: 8192)
-decoder = QPACK::Decoder.new(max_table_size: 8192)
+### Rules
 
-# Update table capacity
-instruction = encoder.update_dynamic_table_size(4096)
-decoder.process_encoder_instructions(instruction)
+| When | Do |
+|---|---|
+| after `Encoder#encode` | `Encoder#write_instructions`, then send the section |
+| after `Decoder#decode`, `BlockedSection#wait`, `Decoder#process_encoder_instructions` or `Decoder#cancel_stream` | `Decoder#write_instructions` |
+| the peer resets a stream, or we stop reading it, before all of its sections were decoded | `Decoder#cancel_stream` |
+| we reset a stream on which a section was encoded | `Encoder#cancel_stream(id, sent: ...)` |
+| the connection ends | `Decoder#close`, which wakes up waiting fibers |
 
-# Insert entries manually
-instruction = encoder.insert_with_literal_name("x-custom", "value")
-decoder.process_encoder_instructions(instruction)
+Instructions have to be sent in the order in which they were generated. `write_instructions` takes
+care of that even if several fibers call it. If you use `take_instructions` instead, let one fiber
+do so. There is no required order *between* the instructions and the field sections, but the field
+sections of one stream have to stay in order.
 
-# Duplicate an entry
-encoder.dynamic_table.insert("repeated-header", "value")
-index = encoder.dynamic_table.base_index
-instruction = encoder.duplicate(index)
-decoder.process_encoder_instructions(instruction)
-```
+RFC 9204 Section 2.1.3 describes how flow control can lead to deadlocks. Give the encoder and
+decoder streams their own flow-control credit, and always keep reading them.
 
-### Decoder Instructions
+### Errors
 
-```crystal
-# Generate decoder feedback
-ack = decoder.section_acknowledgment(stream_id)
-cancel = decoder.stream_cancellation(stream_id)
-increment = decoder.insert_count_increment(10_u64)
+| Exception | Meaning |
+|---|---|
+| `QPACK::ConnectionError` | Close the connection with its `code`. One of `DecompressionError` (0x0200), `EncoderStreamError` (0x0201), `DecoderStreamError` (0x0202). |
+| `QPACK::FieldSectionTooLargeError` | The headers exceed `max_field_section_size`. Only this message is affected. |
+| `QPACK::StreamCancelledError` | A blocked section was given up with `cancel_stream` or `close`. |
+| `ArgumentError` | A capacity given to a constructor is above 1 GiB. |
 
-# Feed decoder instructions back to the encoder
-encoder.process_decoder_instructions(ack)
-```
+All but the last inherit from `QPACK::Error`.
 
-### Configuration
+### Sensitive fields
 
-```crystal
-encoder = QPACK::Encoder.new(
-  max_table_size: 4096,        # Maximum dynamic table size in bytes
-  max_blocked_streams: 100,    # Maximum number of blocked streams
-  use_huffman: true,           # Enable Huffman encoding
-  use_dynamic_table: true      # Enable dynamic table usage
-)
+Compression reveals whether a guessed value is in the table. The encoder never puts these there, and
+marks them so that intermediaries do not either:
 
-decoder = QPACK::Decoder.new(
-  max_table_size: 4096,        # Maximum dynamic table size in bytes
-  max_blocked_streams: 100     # Maximum number of blocked streams
-)
-```
+- fields added with `never_index: true`; the decoder sets this flag too, and re-encoding keeps it
+- `authorization` and `proxy-authorization`, or the names passed as `never_index:` to `Encoder.new`
+- `cookie` and `set-cookie` with a value shorter than 20 bytes
 
-### Never-Indexed Headers
+Longer cookies are indexed, as in browsers.
 
-The following headers are automatically treated as never-indexed:
-- `authorization`
-- `cookie`
-- `set-cookie`
+### Limitations
 
-These headers will have the N bit set and will never be added to the dynamic table.
+- The table capacity is fixed once the settings are known; the encoder does not shrink it.
+- At most 4096 field sections per connection can be unacknowledged. Further ones do not use the
+  dynamic table until some are acknowledged.
+- A blocked section is held in memory in compressed form. Limit the size of the HEADERS frames you
+  accept, and do not read on in a blocked stream.
+- Values are arbitrary bytes. Validating them is up to the HTTP/3 layer.
 
-## API Documentation
+## Compression
 
-### `QPACK::Headers`
+Size in bytes of the [qifs](https://github.com/qpackers/qifs) corpora including instructions.
+Acknowledgments arrive three requests late, up to 100 streams may block:
 
-Ordered collection of `{String, String}` header pairs (`alias HeaderList = Headers`). Unlike stdlib `HTTP::Headers` in Crystal 1.22+, `QPACK::Headers` allows HTTP/3 pseudo-headers (`:method`, `:scheme`, `:authority`, `:path`, `:status`), preserves wire ordering, and retains duplicate header names. Use `#to_http_headers` to convert non-pseudo headers to `HTTP::Headers`.
+| Corpus | Uncompressed | Capacity | ls-qpack 1.2.1 (Python) | this shard |
+|---|---|---|---|---|
+| fb-req-hq | 225,875 | 4096 | 52,435 | 51,350 |
+| fb-resp-hq | 340,737 | 4096 | 58,878 | 59,346 |
+| fb-req-hq | 225,875 | 16,384 | 52,435 | 47,689 |
+| fb-resp-hq | 340,737 | 16,384 | 58,937 | 43,091 |
 
-### `QPACK::Encoder`
-
-#### `#encode(headers : Enumerable(Tuple(String, String)) | HTTP::Headers, stream_id : UInt64? = nil) : {Bytes, Bytes, UInt64, Bool}`
-
-Encodes HTTP headers (`QPACK::Headers`, any `Enumerable({String, String})`, or `HTTP::Headers`) into a field section.
-
-**Returns:**
-- `field_section : Bytes` - Encoded field section for the HEADERS frame
-- `encoder_instructions : Bytes` - Instructions for the encoder stream
-- `required_insert_count : UInt64` - Required Insert Count for this field section
-- `blocks : Bool` - Whether this encoding will block the stream
-
-**Example:**
-```crystal
-field, instr, ric, blocks = encoder.encode(headers, stream_id: 1_u64)
-```
-
-#### `#process_decoder_instructions(instructions : Bytes) : Nil`
-
-Processes decoder stream instructions (Section Acknowledgment, Stream Cancellation, Insert Count Increment).
-
-#### `#update_dynamic_table_size(new_size : Int32) : Bytes`
-
-Generates a Set Dynamic Table Capacity instruction.
-
-#### `#insert_with_name_reference(name_index, value, static : Bool) : Bytes`
-
-Generates an Insert with Name Reference instruction.
-
-#### `#insert_with_literal_name(name, value) : Bytes`
-
-Generates an Insert with Literal Name instruction.
-
-#### `#duplicate(index : UInt64) : Bytes`
-
-Generates a Duplicate instruction.
-
-#### `#acknowledge_stream(stream_id : UInt64)`
-
-Acknowledges a stream (removes from blocked set).
-
-#### `#cancel_stream(stream_id : UInt64)`
-
-Cancels a stream (removes from blocked set).
-
-#### `#update_known_received_count(count : UInt64)`
-
-Updates the Known Received Count (from decoder feedback).
-
-### `QPACK::Decoder`
-
-#### `#decode(field_section : Bytes, stream_id : UInt64? = nil) : DecodeResult`
-
-Decodes a field section into HTTP headers.
-
-**Returns:** `DecodeResult` with:
-- `headers : QPACK::Headers?` - Decoded headers (`nil` if blocked or error)
-- `blocked? : Bool` - Whether decoding is blocked
-- `required_insert_count : UInt64` - Required Insert Count
-- `error : String?` - Error message if decoding failed
-- `success? : Bool` - Whether decoding succeeded
-- `to_http_headers : HTTP::Headers?` - Non-pseudo headers converted to `HTTP::Headers`
-
-**Example:**
-```crystal
-result = decoder.decode(field_section, stream_id: 1_u64)
-
-if result.success? && (headers = result.headers)
-  # Use decoded QPACK::Headers
-elsif result.blocked?
-  # Handle blocking
-elsif result.error
-  puts "Error: #{result.error}"
-end
-```
-
-#### `#process_encoder_instructions(instructions : Bytes) : Array({UInt64, QPACK::Headers})`
-
-Processes encoder instructions and returns newly unblocked streams.
-
-**Returns:** Array of `{stream_id, headers}` tuples for streams that were unblocked.
-
-#### `#section_acknowledgment(stream_id : UInt64) : Bytes`
-
-Generates a Section Acknowledgment instruction.
-
-#### `#stream_cancellation(stream_id : UInt64) : Bytes`
-
-Generates a Stream Cancellation instruction.
-
-#### `#insert_count_increment(increment : UInt64) : Bytes`
-
-Generates an Insert Count Increment instruction.
-
-#### `#stream_blocked?(stream_id : UInt64) : Bool`
-
-Checks if a stream is currently blocked.
-
-#### `#cancel_stream(stream_id : UInt64)`
-
-Cancels a stream and cleans up its state.
-
-## Testing
-
-Run the test suite (including RFC 9204 Appendix B compliance vectors):
-
-```bash
-crystal spec
-```
-
-### QIF Offline Interop Suite
-
-To also run the official IETF QPACK offline interop suite (`qpackers/qifs`, testing decoding against `nghttp3`, `ls-qpack`, `proxygen`, `quinn`, and `f5` plus full encoder/decoder round-trips), point `QIFS_DIR` to a local checkout of `qpackers/qifs`:
-
-```bash
-QIFS_DIR=/path/to/qifs crystal spec
-```
-
-### Benchmarks
-
-Run the included throughput benchmark in release mode:
-
-```bash
-crystal build --release bench/qpack_bench.cr -o bin/qpack_bench && ./bin/qpack_bench
-```
+`tools/lsqpack_diff.py` prints more combinations.
 
 ## Development
 
-### Code Formatting & Linting
-
-```bash
-crystal tool format
+```sh
+crystal spec                 # includes all examples in this file and the API documentation
+crystal tool format --check src spec tools
 ameba
+
+mkdir -p bin
+crystal build --release tools/simulate.cr -o bin/simulate
+bin/simulate 20000           # randomized delays, splits, reordering and cancellations
+
+crystal build --release tools/fuzz.cr -o bin/fuzz
+bin/fuzz 200000
+
+git clone https://github.com/qpackers/qifs
+crystal build --release tools/qifs_interop.cr -o bin/qifs_interop
+bin/qifs_interop qifs        # sections encoded by six other implementations
+
+pip install -r tools/requirements.txt
+crystal build --release tools/lsqpack_driver.cr -o bin/lsqpack_driver
+python tools/lsqpack_diff.py bin/lsqpack_driver 800 qifs
+
+crystal build --release tools/benchmark.cr -o bin/benchmark
+bin/benchmark
 ```
 
 ## Contributing
 
-1. Fork it (https://github.com/http-cr/qpack/fork)
-2. Create your feature branch (`git checkout -b my-new-feature`)
-3. Run tests (`crystal spec`)
-4. Format code (`crystal tool format`)
-5. Commit your changes (`git commit -am 'Add some feature'`)
-6. Push to the branch (`git push origin my-new-feature`)
-7. Create a new Pull Request
+1. Fork it (<https://github.com/http-cr/qpack/fork>)
+2. Create a branch, add a spec that fails without your change, and make it pass
+3. Run the commands above
+4. Open a pull request
 
 ## Contributors
 
@@ -293,4 +196,4 @@ ameba
 
 ## License
 
-MIT License - see LICENSE file for details
+[MIT](LICENSE)

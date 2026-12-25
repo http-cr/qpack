@@ -2,12 +2,12 @@ name: qpack
 version: 1.0.0
 
 description: |
-  QPACK: Field Compression for HTTP/3 (RFC 9204) implementation in Crystal.
+  QPACK field compression for HTTP/3 (RFC 9204).
 
 authors:
   - Stephen Belanger <admin@stephenbelanger.com>
 
-crystal: '>= 1.17.1'
+crystal: '>= 1.22.0'
 
 license: MIT
 
