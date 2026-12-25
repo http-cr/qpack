@@ -22,7 +22,7 @@ dependencies:
     github: http-cr/qpack
 ```
 
-Crystal 1.22 or later is required.
+Crystal 1.22.1 or later is required.
 
 ## Usage
 

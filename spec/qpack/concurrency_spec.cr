@@ -16,7 +16,57 @@ private class SlowIO < IO
   end
 end
 
+# Holds the first write until told to go on.
+private class HeldIO < IO
+  getter writing = Channel(Nil).new
+  getter go_on = Channel(Nil).new
+  getter written = IO::Memory.new
+  @held = false
+
+  def read(slice : Bytes) : NoReturn
+    raise IO::Error.new("Not readable")
+  end
+
+  def write(slice : Bytes) : Nil
+    unless @held
+      @held = true
+      @writing.send(nil)
+      @go_on.receive
+    end
+    @written.write(slice)
+  end
+end
+
 describe "concurrent use" do
+  it "does not let instructions overtake others whose write is in progress" do
+    encoder, decoder = new_encoder(1024), new_decoder(1024)
+    io = HeldIO.new
+    finished = Channel(Nil).new(2)
+    write = -> do
+      spawn do
+        encoder.write_instructions(io)
+        finished.send(nil)
+      end
+    end
+
+    lists = {headers({"x-first", "1"}), headers({"x-second", "2"})}
+    first = encoder.encode(0, lists[0])
+    write.call
+    receive_from(io.writing)
+    second = encoder.encode(4, lists[1])
+    write.call
+    # The other fiber gets as far as it can.
+    10.times { Fiber.yield }
+    sleep 10.milliseconds
+    io.written.should be_empty
+    io.go_on.send(nil)
+    2.times { receive_from(finished) }
+
+    decoder.process_encoder_instructions(io.written.to_slice)
+    decoder.decode(0, first).should eq lists[0]
+    decoder.decode(4, second).should eq lists[1]
+  end
+
   it "writes instructions in order, whichever fiber writes them" do
     encoder = new_encoder(1024)
     decoder = new_decoder(1024)
