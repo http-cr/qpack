@@ -95,7 +95,8 @@ module QPACK
     # many is blocked; the connection must then be closed. Raises
     # `FieldSectionTooLargeError` if the headers exceed
     # `#max_field_section_size`; the connection remains usable. Raises
-    # `StreamCancelledError` after `#close`.
+    # `StreamCancelledError` if the section refers to entries that have not
+    # arrived before `#close`.
     def decode(stream_id : UInt64, section : Bytes) : Headers | BlockedSection
       @lock.synchronize do
         @failure.try { |error| raise error }
@@ -109,6 +110,7 @@ module QPACK
           return decode_lines(stream_id, lines, required_insert_count, base)
         end
 
+        raise closed_error if @closed
         unless blocked
           raise DecompressionError.new("More than #{@max_blocked_streams} blocked streams") if @blocked.size >= @max_blocked_streams
           blocked = @blocked[stream_id] = Deque(BlockedSection).new
@@ -132,6 +134,7 @@ module QPACK
     def process_encoder_instructions(data : Bytes) : Array(BlockedSection)
       @lock.synchronize do
         @failure.try { |error| raise error }
+        raise closed_error if @closed
         insert_count = @table.insert_count
         begin
           @encoder_stream.feed(data) { |reader| process_instruction(reader) }
@@ -150,7 +153,7 @@ module QPACK
     # decode any further section of this stream.
     def cancel_stream(stream_id : UInt64) : Nil
       @lock.synchronize do
-        return if @failure
+        return if @failure || @closed
         # Without a table the peer has nothing to release (RFC 9204 Section
         # 2.2.2.2).
         Wire.write_integer(@instructions, stream_id, 6, 0x40) if @max_table_capacity > 0
@@ -158,10 +161,16 @@ module QPACK
       end
     end
 
-    # Must be called when the connection ends. Wakes up every fiber waiting for a
-    # blocked section with a `StreamCancelledError`.
+    # Must be called when the connection ends, after all instructions that arrived
+    # were processed. Wakes up every fiber waiting for a blocked section with a
+    # `StreamCancelledError`. Field sections that depend on nothing else can still
+    # be decoded.
     def close : Nil
-      @lock.synchronize { fail(StreamCancelledError.new("Decoder is closed")) unless @failure }
+      @lock.synchronize do
+        next if @closed
+        @closed = true
+        fail_blocked(closed_error)
+      end
     end
 
     # Number of entries inserted into the dynamic table so far.
@@ -175,9 +184,18 @@ module QPACK
     end
 
     @failure : Error?
+    @closed = false
+
+    private def closed_error : StreamCancelledError
+      StreamCancelledError.new("Decoder is closed")
+    end
 
     private def fail(error : Error) : Nil
       @failure = error
+      fail_blocked(error)
+    end
+
+    private def fail_blocked(error : Error) : Nil
       @blocked.each_value { |sections| fail_sections(sections, error) }
       @blocked.clear
     end
@@ -224,7 +242,7 @@ module QPACK
     end
 
     private def acknowledge(stream_id : UInt64, required_insert_count : UInt64) : Nil
-      return if required_insert_count == 0
+      return if required_insert_count == 0 || @closed
       Wire.write_integer(@instructions, stream_id, 7, 0x80)
       @reported_insert_count = Math.max(@reported_insert_count, required_insert_count)
     end

@@ -325,7 +325,18 @@ describe QPACK::Decoder do
   end
 
   describe "#close" do
-    it "wakes up waiting fibers and makes later calls fail" do
+    it "still decodes what needs no more instructions" do
+      decoder = decoder_with_entries(1)
+      decoder.take_instructions
+      decoder.close
+      decoder.decode(0, Bytes[0x02, 0x00, 0x80]).should eq headers({"a", "b"})
+      decoder.decode(4, Bytes[0, 0, 0xd1]).should eq headers({":method", "GET"})
+      # Nobody will read it.
+      decoder.take_instructions.should be_empty
+      expect_raises(QPACK::StreamCancelledError, "closed") { decoder.decode(8, Bytes[0x03, 0x00, 0x80]) }
+    end
+
+    it "wakes up waiting fibers and accepts no more instructions" do
       decoder = new_decoder
       blocked = decoder.decode(0, Bytes[0x02, 0x00, 0x80]).should be_a(QPACK::BlockedSection)
       result = Channel(Exception?).new
@@ -338,7 +349,8 @@ describe QPACK::Decoder do
       Fiber.yield
       2.times { decoder.close }
       receive_from(result).should be_a(QPACK::StreamCancelledError)
-      expect_raises(QPACK::StreamCancelledError, "closed") { decoder.decode(4, Bytes[0, 0]) }
+      expect_raises(QPACK::StreamCancelledError, "closed") { decoder.decode(4, Bytes[0x02, 0x00, 0x80]) }
+      decoder.blocked_stream_count.should eq 0
       expect_raises(QPACK::StreamCancelledError, "closed") { decoder.process_encoder_instructions(INSERT_AB) }
       decoder.cancel_stream(4)
       decoder.take_instructions.should be_empty

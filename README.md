@@ -102,7 +102,7 @@ sections that have just become ready.
 | after `Decoder#decode`, `BlockedSection#wait`, `Decoder#process_encoder_instructions` or `Decoder#cancel_stream` | `Decoder#write_instructions` |
 | the peer resets a stream, or we stop reading it, before all of its sections were decoded | `Decoder#cancel_stream` |
 | we reset a stream on which a section was encoded | `Encoder#cancel_stream(id, sent: ...)` |
-| the connection ends | `Decoder#close`, which wakes up waiting fibers |
+| the connection ends, and all instructions that arrived were processed | `Decoder#close`, which wakes up waiting fibers |
 
 Instructions have to be sent in the order in which they were generated. `write_instructions` takes
 care of that even if several fibers call it. If you use `take_instructions` instead, let one fiber
