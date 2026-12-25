@@ -218,10 +218,10 @@ describe QPACK::Decoder do
           results.send(blocked.wait(DEADLINE))
         end
       end
-      2.times { waiting.receive }
+      2.times { receive_from(waiting) }
       Fiber.yield
       decoder.process_encoder_instructions(encoder.take_instructions)
-      2.times { results.receive.should eq headers({"x-a", "1"}) }
+      2.times { receive_from(results).should eq headers({"x-a", "1"}) }
     end
 
     it "decodes several sections of one stream in order" do
@@ -337,7 +337,7 @@ describe QPACK::Decoder do
       end
       Fiber.yield
       2.times { decoder.close }
-      result.receive.should be_a(QPACK::StreamCancelledError)
+      receive_from(result).should be_a(QPACK::StreamCancelledError)
       expect_raises(QPACK::StreamCancelledError, "closed") { decoder.decode(4, Bytes[0, 0]) }
       expect_raises(QPACK::StreamCancelledError, "closed") { decoder.process_encoder_instructions(INSERT_AB) }
       decoder.cancel_stream(4)

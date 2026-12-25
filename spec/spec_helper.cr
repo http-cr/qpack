@@ -30,3 +30,13 @@ end
 def dynamic?(section : Bytes) : Bool
   section[0] != 0
 end
+
+# Receives from *channel*, failing instead of waiting forever.
+def receive_from(channel : Channel(T)) : T forall T
+  select
+  when value = channel.receive
+    value
+  when timeout(DEADLINE)
+    fail("nothing received")
+  end
+end

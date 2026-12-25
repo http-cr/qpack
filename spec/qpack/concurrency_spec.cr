@@ -31,7 +31,7 @@ describe "concurrent use" do
         sections.send({index * 4, section, list})
       end
     end
-    received = Array.new(100) { sections.receive }
+    received = Array.new(100) { receive_from(sections) }
 
     decoder.process_encoder_instructions(encoder_stream.written.to_slice)
     decoder.insert_count.should eq encoder.insert_count
@@ -46,27 +46,21 @@ describe "concurrent use" do
   it "works from fibers that run in parallel" do
     encoder, decoder = new_encoder(512, 8), new_decoder(512, 8)
     context = Fiber::ExecutionContext::Parallel.new("qpack", 4)
-    failures = Channel(Exception?).new(16)
-    encoder_stream, decoder_stream = Channel(Bytes).new(1024), Channel(Bytes).new(1024)
+    encoder_stream, decoder_stream = Channel(Bytes).new(10_000), Channel(Bytes).new(10_000)
     encoder_order, decoder_order = Sync::Mutex.new, Sync::Mutex.new
-    done = Channel(Nil).new(2)
-
-    context.spawn do
-      while data = encoder_stream.receive?
-        decoder.process_encoder_instructions(data)
-        decoder_order.synchronize { decoder_stream.send(decoder.take_instructions) }
+    # One result per fiber: `nil`, or why it failed.
+    results = Channel(Exception?).new(10)
+    start = ->(work : Proc(Nil)) do
+      context.spawn do
+        work.call
+        results.send(nil)
+      rescue error
+        results.send(error)
       end
-      done.send(nil)
-    end
-    context.spawn do
-      while data = decoder_stream.receive?
-        encoder.process_decoder_instructions(data)
-      end
-      done.send(nil)
     end
 
     8_u64.times do |worker|
-      context.spawn do
+      start.call(-> do
         500_u64.times do |round|
           stream_id = (round * 8 + worker) * 4
           list = headers({":path", "/#{round % 7}"}, {"x-worker", "#{worker}"}, {"x-round", "#{round}"})
@@ -77,19 +71,38 @@ describe "concurrent use" do
           raise "Got #{result} instead of #{list}" unless result == list
           decoder_order.synchronize { decoder_stream.send(decoder.take_instructions) }
         end
-        failures.send(nil)
-      rescue error
-        failures.send(error)
-      end
+      end)
     end
+    start.call(-> do
+      while data = encoder_stream.receive?
+        decoder.process_encoder_instructions(data)
+        decoder_order.synchronize { decoder_stream.send(decoder.take_instructions) }
+      end
+    end)
+    start.call(-> do
+      while data = decoder_stream.receive?
+        encoder.process_decoder_instructions(data)
+      end
+    end)
 
-    8.times { failures.receive.should be_nil }
+    # If one of the readers fails, its error arrives among these.
+    8.times { receive_from(results).should be_nil }
     encoder_stream.close
-    done.receive
+    receive_from(results).should be_nil
     decoder_stream.close
-    done.receive
+    receive_from(results).should be_nil
+
     encoder.outstanding_section_count.should eq 0
     encoder.known_received_count.should eq encoder.insert_count
-    encoder.insert_count.should be > 100
+    encoder.blocked_stream_count.should eq 0
+    # How much was inserted depends on scheduling. But no reference may have been
+    # leaked, which would keep the table from being replaced now.
+    inserted = encoder.insert_count
+    inserted.should be > 0
+    20_u64.times do |index|
+      list = headers({"x-later", "#{index}"})
+      2.times { |time| exchange(encoder, decoder, 20_000_u64 + index * 8 + time * 4, list).should eq list }
+    end
+    encoder.insert_count.should be >= inserted + 20
   end
 end

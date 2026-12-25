@@ -223,6 +223,16 @@ describe QPACK::Encoder do
       dynamic?(encoder.encode(4, headers({"x-c", "3"}))).should be_true
     end
 
+    it "considers a stream at risk until its most demanding section can be decoded" do
+      encoder = new_encoder(blocked: 1)
+      encoder.encode(0, headers({"x-a", "1"}, {"x-b", "2"}))
+      encoder.encode(0, headers({"x-a", "1"}))
+      encoder.process_decoder_instructions(Bytes[0x01])
+      encoder.blocked_stream_count.should eq 1
+      encoder.process_decoder_instructions(Bytes[0x01])
+      encoder.blocked_stream_count.should eq 0
+    end
+
     it "releases streams that the peer cancelled" do
       encoder = new_encoder(blocked: 1)
       2.times { encoder.encode(0, headers({"x-a", "1"})) }
@@ -281,6 +291,18 @@ describe QPACK::Encoder do
       list.add("x-u", "3").add("x-u", "4").add("x-u", "3").add("x-u", "4")
       exchange(encoder, decoder, 4, list).should eq list
       exchange(encoder, decoder, 8, list).should eq list
+    end
+
+    it "does not evict an acknowledged entry that the same section refers to" do
+      encoder, decoder = new_encoder(128), new_decoder(128)
+      small = {"x-u", "0"}
+      large = {"user-agent", "v" * 58} # 100 bytes, so it only fits alone
+      exchange(encoder, decoder, 0, headers(small))
+      exchange(encoder, decoder, 4, headers(large)) # is worth an insertion next time
+      exchange(encoder, decoder, 8, headers(small, large)).should eq headers(small, large)
+      encoder.insert_count.should eq 1
+      exchange(encoder, decoder, 12, headers(large)).should eq headers(large)
+      encoder.insert_count.should eq 2
     end
 
     it "keeps replacing entries while requests overlap and share a header" do
