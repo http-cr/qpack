@@ -162,13 +162,41 @@ describe QPACK::Encoder do
     it "uses only acknowledged entries if blocking is not allowed" do
       encoder, decoder = new_encoder(blocked: 0), new_decoder(blocked: 0)
       list = headers({"x-a", "1"})
-      section = encoder.encode(0, list)
+      # Inserting costs extra here, so the encoder waits for a repetition.
+      encoder.encode(0, list)
+      encoder.take_instructions.should be_empty
+      section = encoder.encode(4, list)
       dynamic?(section).should be_false
       # The decoder accepts it before the insertion arrives.
-      decoder.decode(0, section).should eq list
+      decoder.decode(4, section).should eq list
+
       decoder.process_encoder_instructions(encoder.take_instructions)
+      dynamic?(encoder.encode(8, list)).should be_false
       encoder.process_decoder_instructions(decoder.take_instructions)
-      dynamic?(encoder.encode(4, list)).should be_true
+      section = encoder.encode(12, list)
+      dynamic?(section).should be_true
+      decoder.decode(12, section).should eq list
+    end
+
+    it "keeps using an old entry until its duplicate is acknowledged" do
+      encoder, decoder = new_encoder(544, 0), new_decoder(544, 0) # room for 16 entries of 34 bytes
+      ("a".."m").each do |name|
+        2.times { encoder.encode(0, headers({name, "v"})) }
+      end
+      deliver = -> do
+        decoder.process_encoder_instructions(encoder.take_instructions)
+        encoder.process_decoder_instructions(decoder.take_instructions)
+      end
+      deliver.call
+      section = encoder.encode(0, headers({"a", "v"}))
+      encoder.insert_count.should eq 14
+      dynamic?(section).should be_true
+      # The duplicate is found first, but still cannot be used.
+      dynamic?(encoder.encode(4, headers({"a", "v"}))).should be_true
+      encoder.insert_count.should eq 14
+      decoder.decode(0, section).should eq headers({"a", "v"})
+      deliver.call
+      encoder.known_received_count.should eq 14
     end
 
     it "considers a stream at risk until all its sections are acknowledged" do

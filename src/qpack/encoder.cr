@@ -1,4 +1,5 @@
 require "./headers"
+require "./instruction_output"
 require "./encoder/field_history"
 require "./encoder/field_line"
 require "./encoder/section_tracker"
@@ -6,7 +7,6 @@ require "./errors/decoder_stream_error"
 require "./tables/encoder_table"
 require "./tables/static_table"
 require "./wire/instruction_buffer"
-require "./wire/instruction_output"
 
 module QPACK
   # Compresses the field sections one endpoint sends (RFC 9204 Section 2.1).
@@ -45,7 +45,7 @@ module QPACK
   #
   # All methods may be called concurrently from any fiber or thread.
   class Encoder
-    include Wire::InstructionOutput
+    include InstructionOutput
 
     # Default for the memory we spend on the dynamic table.
     DEFAULT_CAPACITY = 4096_u64
@@ -221,18 +221,22 @@ module QPACK
     private struct References
       getter required_insert_count = 0_u64
       getter oldest = UInt64::MAX
-      getter? may_block : Bool
 
-      def initialize(@allowed : Bool, @may_block : Bool, @known_received_count : UInt64)
+      # Entries at or above this index must not be referred to.
+      getter limit : UInt64
+
+      def initialize(allowed : Bool, @may_block : Bool, @known_received_count : UInt64)
+        @limit = !allowed ? 0_u64 : @may_block ? UInt64::MAX : @known_received_count
+      end
+
+      # Whether an entry can be used in the section that inserts it.
+      def immediate? : Bool
+        @limit == UInt64::MAX
       end
 
       # Entries below this index may be evicted without harming this section.
       def evictable_end : UInt64
         Math.min(@known_received_count, @oldest)
-      end
-
-      def allowed?(index : UInt64) : Bool
-        @allowed && (@may_block || index < @known_received_count)
       end
 
       def add(index : UInt64) : Nil
@@ -270,7 +274,7 @@ module QPACK
         if index = StaticTable.find(field.name, field.value)
           return FieldLine.new(:static_indexed, field, index)
         end
-        if (index = find_or_insert(field, references)) && references.value.allowed?(index)
+        if index = find_or_insert(field, references)
           references.value.add(index)
           return FieldLine.new(:dynamic_indexed, field, index)
         end
@@ -279,38 +283,44 @@ module QPACK
       if index = StaticTable.find_name(field.name)
         return FieldLine.new(:static_name, field, index)
       end
-      if (index = find_or_insert_name(field, references)) && references.value.allowed?(index)
+      if index = find_or_insert_name(field, references)
         references.value.add(index)
         return FieldLine.new(:dynamic_name, field, index)
       end
       FieldLine.new(:literal, field)
     end
 
-    # Returns the index of an entry equal to *field*, creating one if that looks
-    # worthwhile. Returns `nil` if the field should be sent as a literal.
+    # Returns the index of an entry equal to *field* that this section may refer
+    # to. Creates one if that looks worthwhile, even if only later sections can
+    # benefit. Returns `nil` if the field should be sent as a literal.
     private def find_or_insert(field : Field, references : References*) : UInt64?
       return unless @table.fits?(field.name, field.value)
 
       if index = @table.find(field.name, field.value)
-        return index unless @table.draining?(index)
-        copy = duplicate(index, field, references)
-        # Usually there is no room because of unacknowledged entries.
-        return copy || (index unless @table.expiring?(index))
+        # This fails while unacknowledged entries take up the space.
+        index = duplicate(index, field, references) || index if @table.draining?(index)
+        return @table.older(index, references.value.limit)
       end
 
-      # A field that occurs for the first time is not worth evicting others.
-      return unless @seen_fields.seen?(field.name, field.value) || @table.room?(field.size)
-      insert(field.name, field.value, references)
+      # The first occurrence of a field is not worth evicting others, nor
+      # sending it twice.
+      seen = @seen_fields.seen?(field.name, field.value)
+      return unless seen || (references.value.immediate? && @table.room?(field.size))
+      index = insert(field.name, field.value, references)
+      index if index && index < references.value.limit
     end
 
-    # Returns the index of an entry called like *field*, creating one without a
-    # value if the name recurs with changing values.
+    # Returns the index of an entry called like *field* that this section may
+    # refer to. Creates one without a value if the name recurs with changing
+    # values.
     private def find_or_insert_name(field : Field, references : References*) : UInt64?
       return unless @table.fits?(field.name, "")
 
       index = @table.find_name(field.name)
-      return index if index && !@table.draining?(index)
-      insert(field.name, "", references) if @seen_names.seen?(field.name)
+      if index.nil? || @table.draining?(index)
+        index = insert(field.name, "", references) || index if @seen_names.seen?(field.name)
+      end
+      @table.older_name(index, references.value.limit) if index
     end
 
     # Renews an entry that is about to be evicted.

@@ -32,6 +32,19 @@ describe QPACK::EncoderTable do
     table.find_name("a").should eq 1
   end
 
+  it "finds older entries below a limit" do
+    table = QPACK::EncoderTable.new(1000)
+    {"1", "2", "1", "1"}.each { |value| table.insert("a", value) }
+    table.older(3, 4).should eq 3
+    table.older(3, 3).should eq 2
+    table.older(3, 2).should eq 0
+    table.older(3, 0).should be_nil
+    table.older_name(3, 2).should eq 1
+    table.capacity = 102
+    table.older_name(3, 2).should be_nil # expiring
+    table.older(3, 1).should be_nil      # evicted
+  end
+
   it "evicts when the capacity is reduced" do
     table = filled_table(102, "a", "b", "c")
     table.capacity = 67

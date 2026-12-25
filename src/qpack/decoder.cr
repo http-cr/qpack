@@ -4,10 +4,10 @@ require "./errors/decompression_error"
 require "./errors/encoder_stream_error"
 require "./errors/stream_cancelled_error"
 require "./headers"
+require "./instruction_output"
 require "./tables/dynamic_table"
 require "./tables/static_table"
 require "./wire/instruction_buffer"
-require "./wire/instruction_output"
 require "./wire/writer"
 
 module QPACK
@@ -44,7 +44,7 @@ module QPACK
   # that the bytes of the encoder stream, and the field sections of each stream,
   # are passed in the order they were received.
   class Decoder
-    include Wire::InstructionOutput
+    include InstructionOutput
 
     # Largest accepted maximum table capacity.
     MAX_TABLE_CAPACITY = 1_u64 << 30

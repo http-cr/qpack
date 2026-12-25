@@ -22,7 +22,12 @@ module QPACK
       getter offset : UInt64
       property pins = 0
 
-      def initialize(@offset : UInt64)
+      # The next older entries with the same content, and with the same name.
+      # They may have been evicted since.
+      getter older_field : UInt64?
+      getter older_name : UInt64?
+
+      def initialize(@offset : UInt64, @older_field : UInt64?, @older_name : UInt64?)
       end
     end
 
@@ -43,8 +48,27 @@ module QPACK
       @by_name[name]?
     end
 
+    # Returns the newest entry equal to entry *index*, that one included, that
+    # is below *limit* and not `#expiring?`.
+    def older(index : UInt64, limit : UInt64) : UInt64?
+      select_older(index, limit, &.older_field)
+    end
+
+    # Like `#older`, for entries that only have the name in common.
+    def older_name(index : UInt64, limit : UInt64) : UInt64?
+      select_older(index, limit, &.older_name)
+    end
+
+    private def select_older(index : UInt64?, limit : UInt64, & : Slot -> UInt64?) : UInt64?
+      while index && index >= first_index
+        return if expiring?(index)
+        return index if index < limit
+        index = yield @slots[index - first_index]
+      end
+    end
+
     def insert(name : String, value : String) : UInt64
-      @slots.push(Slot.new(@inserted_bytes))
+      @slots.push(Slot.new(@inserted_bytes, find(name, value), find_name(name)))
       @inserted_bytes += Field.size(name, value)
       index = super
       @by_field[{name, value}] = index
