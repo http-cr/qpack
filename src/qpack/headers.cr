@@ -1,257 +1,160 @@
 require "http/headers"
+require "./field"
 
 module QPACK
-  # Ordered collection of HTTP/3 header `{name, value}` pairs.
+  # Ordered list of field lines, as they appear in a field section.
   #
-  # Unlike Crystal 1.22+'s `HTTP::Headers` (which validates RFC 9110 tokens and rejects
-  # HTTP/2 & HTTP/3 pseudo-headers like `:method` and `:status`), `QPACK::Headers`
-  # preserves exact wire ordering, allows pseudo-headers, and retains duplicate header
-  # names (such as multiple `set-cookie` fields).
+  # Unlike `HTTP::Headers` this preserves order and duplicates, accepts
+  # pseudo-headers such as `:method`, and records which fields must never be
+  # indexed. Names are compared exactly; HTTP/3 field names are lowercase.
   #
-  # Includes `Enumerable(Tuple(String, String))` so standard iteration and
-  # collection methods work directly on header pairs.
+  # Enumerating yields `{name, value}` tuples. Use `#each_field` to see the
+  # never-indexed flag as well.
   #
   # ```
   # headers = QPACK::Headers.new
-  # headers.add(":method", "GET")
-  # headers.add(":path", "/items")
-  # headers.add("set-cookie", "a=1")
-  # headers.add("set-cookie", "b=2")
+  # headers.add(":method", "GET").add("accept", "text/html").add("accept", "*/*")
+  # headers.add("x-api-key", "secret", never_index: true)
   #
-  # headers[":method"]            # => "GET"
-  # headers.get_all("set-cookie") # => ["a=1", "b=2"]
-  # headers.size                  # => 4
+  # headers[":method"]        # => "GET"
+  # headers.get_all("accept") # => ["text/html", "*/*"]
+  # headers.size              # => 4
   # ```
-  struct Headers
-    include Enumerable(Tuple(String, String))
+  class Headers
+    include Enumerable({String, String})
 
-    # Underlying ordered array of `{name, value}` header tuples.
-    #
-    # ```
-    # headers = QPACK::Headers.new([{":status", "200"}])
-    # headers.pairs # => [{":status", "200"}]
-    # ```
-    getter pairs : Array(Tuple(String, String))
+    @fields = [] of Field
 
-    # Creates an empty `Headers` collection with the given `initial_capacity`.
-    #
-    # ```
-    # headers = QPACK::Headers.new(16)
-    # headers.empty? # => true
-    # ```
-    def initialize(initial_capacity : Int32 = 8)
-      @pairs = Array(Tuple(String, String)).new(initial_capacity)
+    # Creates an empty list.
+    def initialize
     end
 
-    # Creates a `Headers` collection backed by an existing array of `{name, value}` tuples.
-    #
-    # ```
-    # headers = QPACK::Headers.new([{":method", "GET"}, {":path", "/"}])
-    # headers.size # => 2
-    # ```
-    def initialize(@pairs : Array(Tuple(String, String)))
+    # Creates a copy of *headers*, never-indexed flags included.
+    def initialize(headers : Headers)
+      headers.each_field { |field| self << field }
     end
 
-    # Appends a `{name, value}` header pair and returns `self` for chaining.
-    #
-    # Duplicate header names are preserved in insertion order.
+    # Creates a list from `{name, value}` pairs.
     #
     # ```
-    # headers = QPACK::Headers.new
-    # headers.add(":method", "POST").add("content-type", "application/json")
-    # headers.size # => 2
+    # QPACK::Headers.new({":status" => "204"}).to_a # => [{":status", "204"}]
     # ```
-    def add(name : String, value : String) : self
-      @pairs << {name, value}
+    def initialize(pairs : Enumerable({String, String}))
+      pairs.each { |name, value| add(name, value) }
+    end
+
+    # Creates a list from standard library headers, one field per value.
+    #
+    # ```
+    # QPACK::Headers.new(HTTP::Headers{"accept" => ["a", "b"]}).to_a # => [{"accept", "a"}, {"accept", "b"}]
+    # ```
+    def initialize(headers : HTTP::Headers)
+      headers.each do |name, values|
+        values.each { |value| add(name, value) }
+      end
+    end
+
+    # Appends a field and returns `self`.
+    #
+    # With *never_index*, the encoder sends the field as a literal carrying the
+    # `N` bit, so that no hop stores it in a compression context.
+    def add(name : String, value : String, *, never_index : Bool = false) : self
+      self << Field.new(name, value, never_index)
+    end
+
+    # Appends *field* and returns `self`.
+    def <<(field : Field) : self
+      @fields << field
       self
     end
 
-    # Appends a `{name, value}` header pair and returns `value`.
-    #
-    # Note that unlike `Hash#[]=`, this appends a new entry rather than
-    # replacing existing entries with the same `name`.
-    #
-    # ```
-    # headers = QPACK::Headers.new
-    # headers["x-tag"] = "one"
-    # headers["x-tag"] = "two"
-    # headers.get_all("x-tag") # => ["one", "two"]
-    # ```
-    def []=(name : String, value : String) : String
-      @pairs << {name, value}
-      value
-    end
-
-    # Returns the first value associated with `name`.
-    #
-    # Raises `KeyError` if no header with `name` is present.
-    #
-    # ```
-    # headers = QPACK::Headers.new([{":status", "200"}])
-    # headers[":status"] # => "200"
-    # ```
+    # Returns the first value of *name*. Raises `KeyError` if there is none.
     def [](name : String) : String
       self[name]? || raise KeyError.new("Missing header: #{name.inspect}")
     end
 
-    # Returns the first value associated with `name`, or `nil` if not present.
-    #
-    # ```
-    # headers = QPACK::Headers.new([{":status", "200"}])
-    # headers[":status"]? # => "200"
-    # headers["server"]?  # => nil
-    # ```
+    # Returns the first value of *name*, or `nil`.
     def []?(name : String) : String?
-      @pairs.each do |k, v|
-        return v if k == name
-      end
-      nil
+      @fields.find { |field| field.name == name }.try(&.value)
     end
 
-    # Returns an array of all values associated with `name` in wire order.
-    #
-    # Returns an empty array if `name` is not present.
-    #
-    # ```
-    # headers = QPACK::Headers.new([{"set-cookie", "a=1"}, {"set-cookie", "b=2"}])
-    # headers.get_all("set-cookie") # => ["a=1", "b=2"]
-    # headers.get_all("missing")    # => []
-    # ```
+    # Returns every value of *name*, in order.
     def get_all(name : String) : Array(String)
-      values = Array(String).new
-      @pairs.each do |k, v|
-        values << v if k == name
-      end
-      values
+      @fields.compact_map { |field| field.value if field.name == name }
     end
 
-    # Returns an array of all values associated with `name`.
-    #
-    # Raises `KeyError` if no header with `name` is present.
-    #
-    # ```
-    # headers = QPACK::Headers.new([{"accept", "text/html"}, {"accept", "*/*"}])
-    # headers.get("accept") # => ["text/html", "*/*"]
-    # ```
-    def get(name : String) : Array(String)
-      values = get_all(name)
-      raise KeyError.new("Missing header: #{name.inspect}") if values.empty?
-      values
-    end
-
-    # Returns an array of all values associated with `name`, or `nil` if absent.
-    #
-    # ```
-    # headers = QPACK::Headers.new([{"accept", "*/*"}])
-    # headers.get?("accept")  # => ["*/*"]
-    # headers.get?("missing") # => nil
-    # ```
-    def get?(name : String) : Array(String)?
-      values = get_all(name)
-      values.empty? ? nil : values
-    end
-
-    # Returns `true` if at least one header with `name` exists.
-    #
-    # ```
-    # headers = QPACK::Headers.new([{":method", "GET"}])
-    # headers.has_key?(":method") # => true
-    # headers.has_key?("host")    # => false
-    # ```
+    # Returns whether a field called *name* exists.
     def has_key?(name : String) : Bool
-      !self[name]?.nil?
+      @fields.any? { |field| field.name == name }
     end
 
-    # Yields each `{name, value}` header pair in wire order.
-    #
-    # ```
-    # headers = QPACK::Headers.new([{":method", "GET"}, {":path", "/"}])
-    # headers.each do |name, value|
-    #   puts "#{name}: #{value}"
-    # end
-    # ```
-    def each(& : Tuple(String, String) ->) : Nil
-      @pairs.each { |pair| yield pair }
+    # Yields the name and value of each field, in order.
+    def each(& : {String, String} ->) : Nil
+      @fields.each { |field| yield field.to_tuple }
     end
 
-    # Returns the total number of header pairs (including duplicates).
+    # Yields each `Field`, in order.
     #
     # ```
-    # headers = QPACK::Headers.new([{":status", "200"}, {"content-length", "0"}])
-    # headers.size # => 2
+    # headers = QPACK::Headers.new.add("x-token", "abc", never_index: true)
+    # headers.each_field { |field| field.never_index? } # => nil
     # ```
+    def each_field(& : Field ->) : Nil
+      @fields.each { |field| yield field }
+    end
+
+    # Number of fields, including duplicates.
     def size : Int32
-      @pairs.size
+      @fields.size
     end
 
-    # Returns `true` if the collection contains no header pairs.
-    #
-    # ```
-    # QPACK::Headers.new.empty? # => true
-    # ```
+    # Returns whether there are no fields.
     def empty? : Bool
-      @pairs.empty?
+      @fields.empty?
     end
 
-    # Returns a shallow copy of the underlying `{name, value}` pairs array.
+    # Size of the field section as defined by RFC 9114 Section 4.2.2, for
+    # comparison with the peer's `SETTINGS_MAX_FIELD_SECTION_SIZE`.
     #
     # ```
-    # headers = QPACK::Headers.new([{":path", "/"}])
-    # headers.to_a # => [{":path", "/"}]
+    # QPACK::Headers.new([{":status", "200"}]).field_section_size # => 42
     # ```
-    def to_a : Array(Tuple(String, String))
-      @pairs.dup
+    def field_section_size : UInt64
+      @fields.sum(0_u64, &.size)
     end
 
-    # Converts all non-pseudo headers into a standard library `HTTP::Headers`.
+    # Copies every field except pseudo-headers into an `HTTP::Headers`.
     #
-    # Pseudo-headers (names starting with `':'`, such as `:method` or `:status`)
-    # are skipped because `HTTP::Headers` rejects them. Duplicate regular header
-    # names are added via `HTTP::Headers#add`.
+    # Raises `ArgumentError` if `HTTP::Headers` rejects a name or value.
     #
     # ```
-    # headers = QPACK::Headers.new([{":status", "200"}, {"content-type", "text/plain"}])
-    # http_headers = headers.to_http_headers
-    # http_headers["content-type"]     # => "text/plain"
-    # http_headers.has_key?(":status") # => false
+    # headers = QPACK::Headers.new([{":status", "200"}, {"server", "crystal"}])
+    # headers.to_http_headers # => HTTP::Headers{"server" => "crystal"}
     # ```
     def to_http_headers : HTTP::Headers
-      http_headers = HTTP::Headers.new
-      @pairs.each do |name, value|
-        next if name.starts_with?(':')
-        http_headers.add(name, value)
+      result = HTTP::Headers.new
+      each { |name, value| result.add(name, value) unless name.starts_with?(':') }
+      result
+    end
+
+    # Two lists are equal if they hold equal fields, never-indexed flags
+    # included, in the same order.
+    def_equals_and_hash @fields
+
+    # Lists the fields, hiding the value of never-indexed ones.
+    def inspect(io : IO) : Nil
+      io << "QPACK::Headers{"
+      @fields.join(io, ", ") do |field|
+        field.name.inspect(io)
+        io << ": "
+        field.never_index? ? io << "[never indexed]" : field.value.inspect(io)
       end
-      http_headers
+      io << '}'
     end
 
-    # Returns `true` if `other` contains the exact same `{name, value}` pairs in the same order.
-    #
-    # ```
-    # a = QPACK::Headers.new([{":path", "/"}])
-    # b = QPACK::Headers.new([{":path", "/"}])
-    # a == b # => true
-    # ```
-    def ==(other : Headers) : Bool
-      @pairs == other.pairs
-    end
-
-    # Returns `true` if the underlying pairs equal the given array of `{name, value}` tuples.
-    #
-    # ```
-    # headers = QPACK::Headers.new([{":path", "/"}])
-    # headers == [{":path", "/"}] # => true
-    # ```
-    def ==(other : Array(Tuple(String, String))) : Bool
-      @pairs == other
+    # Same as `#inspect`.
+    def to_s(io : IO) : Nil
+      inspect(io)
     end
   end
-
-  # Alias for `QPACK::Headers`, representing a decoded or encodable list of
-  # ordered HTTP/3 header pairs.
-  #
-  # ```
-  # list : QPACK::HeaderList = QPACK::Headers.new([{":method", "GET"}])
-  # list[":method"] # => "GET"
-  # ```
-  alias HeaderList = Headers
 end
