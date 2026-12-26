@@ -92,7 +92,8 @@ module QPACK
     # size of what it passes, and should not read on in a blocked stream.
     #
     # Raises `DecompressionError` if the section is invalid or one stream too
-    # many is blocked; the connection must then be closed. Raises
+    # many is blocked; the connection must then be closed, all blocked sections
+    # fail with that error, and every later call raises again. Raises
     # `FieldSectionTooLargeError` if the headers exceed
     # `#max_field_section_size`; the connection remains usable. Raises
     # `StreamCancelledError` if the section refers to entries that have not
@@ -100,24 +101,29 @@ module QPACK
     def decode(stream_id : UInt64, section : Bytes) : Headers | BlockedSection
       @lock.synchronize do
         @failure.try { |error| raise error }
-        reader = Wire::Reader(DecompressionError).new(section)
-        required_insert_count, base = read_prefix(reader)
-        lines = section[reader.position..]
+        begin
+          reader = Wire::Reader(DecompressionError).new(section)
+          required_insert_count, base = read_prefix(reader)
+          lines = section[reader.position..]
 
-        # Sections of one stream are decoded, and acknowledged, in order.
-        blocked = @blocked[stream_id]?
-        if blocked.nil? && required_insert_count <= @table.insert_count
-          return decode_lines(stream_id, lines, required_insert_count, base)
-        end
+          # Sections of one stream are decoded, and acknowledged, in order.
+          blocked = @blocked[stream_id]?
+          if blocked.nil? && required_insert_count <= @table.insert_count
+            return decode_lines(stream_id, lines, required_insert_count, base)
+          end
 
-        raise closed_error if @closed
-        unless blocked
-          raise DecompressionError.new("More than #{@max_blocked_streams} blocked streams") if @blocked.size >= @max_blocked_streams
-          blocked = @blocked[stream_id] = Deque(BlockedSection).new
+          raise closed_error if @closed
+          unless blocked
+            raise DecompressionError.new("More than #{@max_blocked_streams} blocked streams") if @blocked.size >= @max_blocked_streams
+            blocked = @blocked[stream_id] = Deque(BlockedSection).new
+          end
+          result = BlockedSection.new(stream_id, required_insert_count, base, lines.dup)
+          blocked << result
+          result
+        rescue error : DecompressionError
+          fail(error)
+          raise error
         end
-        result = BlockedSection.new(stream_id, required_insert_count, base, lines.dup)
-        blocked << result
-        result
       end
     end
 
@@ -217,10 +223,18 @@ module QPACK
       ready = [] of BlockedSection
       @blocked.reject! do |_, sections|
         while (section = sections.first?) && section.required_insert_count <= @table.insert_count
-          section.complete(decode_blocked(section))
+          outcome = decode_blocked(section)
+          section.complete(outcome)
           ready << sections.shift
+          if outcome.is_a?(DecompressionError)
+            # A DecompressionError is a fatal connection error (RFC 9204 §2.2.2).
+            @failure = outcome
+          end
         end
         sections.empty?
+      end
+      if error = @failure
+        fail_blocked(error)
       end
       ready
     end

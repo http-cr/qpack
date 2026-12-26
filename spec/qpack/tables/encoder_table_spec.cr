@@ -45,6 +45,16 @@ describe QPACK::EncoderTable do
     table.older(3, 1).should be_nil      # evicted
   end
 
+  it "caps the number of entries inspected by older and older_name" do
+    table = QPACK::EncoderTable.new(100_000)
+    (QPACK::EncoderTable::MAX_LOOKUP_STEPS + 5).times { |i| table.insert("x-same", "v#{i}") }
+    newest = table.insert_count - 1
+    # An acknowledged entry within MAX_LOOKUP_STEPS is found.
+    table.older_name(newest, newest - QPACK::EncoderTable::MAX_LOOKUP_STEPS + 2).should_not be_nil
+    # An entry deeper than MAX_LOOKUP_STEPS falls back to nil instead of scanning the table.
+    table.older_name(newest, 1).should be_nil
+  end
+
   it "evicts when the capacity is reduced" do
     table = filled_table(102, "a", "b", "c")
     table.capacity = 67

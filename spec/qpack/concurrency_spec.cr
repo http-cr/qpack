@@ -155,4 +155,47 @@ describe "concurrent use" do
     end
     encoder.insert_count.should be >= inserted + 20
   end
+
+  it "handles cancel_stream and close racing against decode and wait in parallel" do
+    context = Fiber::ExecutionContext::Parallel.new("qpack-cancel", 4)
+    50.times do |round|
+      encoder, decoder = new_encoder(4096, 16), new_decoder(4096, 16)
+      sections = Array.new(8) { |i| encoder.encode(i.to_u64 * 4, headers({"x-race-#{i}", "v#{round}"})) }
+      instructions = encoder.take_instructions
+      results = Channel(Exception?).new(10)
+
+      8.times do |i|
+        context.spawn do
+          begin
+            res = decoder.decode(i.to_u64 * 4, sections[i])
+            res.wait(DEADLINE) if res.is_a?(QPACK::BlockedSection)
+            results.send(nil)
+          rescue QPACK::StreamCancelledError
+            results.send(nil)
+          rescue error
+            results.send(error)
+          end
+        end
+      end
+
+      context.spawn do
+        begin
+          if round.even?
+            4.times { |i| decoder.cancel_stream(i.to_u64 * 4) }
+            decoder.process_encoder_instructions(instructions)
+          else
+            decoder.close
+          end
+          results.send(nil)
+        rescue QPACK::StreamCancelledError
+          results.send(nil)
+        rescue error
+          results.send(error)
+        end
+      end
+
+      9.times { receive_from(results).should be_nil }
+      decoder.blocked_stream_count.should eq 0
+    end
+  end
 end

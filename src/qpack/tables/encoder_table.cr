@@ -15,6 +15,11 @@ module QPACK
     DRAINING_DIVISOR = 4_u64
     EXPIRING_DIVISOR = 8_u64
 
+    # Upper bound on how many entries sharing a field or name `#older` /
+    # `#older_name` inspect before falling back to a literal. Keeps encoding
+    # O(1) even when a peer never acknowledges and many entries share one name.
+    MAX_LOOKUP_STEPS = 16
+
     # Bytes ever inserted. The distance to `Slot#offset` is an entry's age.
     @inserted_bytes = 0_u64
 
@@ -60,10 +65,12 @@ module QPACK
     end
 
     private def select_older(index : UInt64?, limit : UInt64, & : Slot -> UInt64?) : UInt64?
-      while index && index >= first_index
+      steps = 0
+      while index && index >= first_index && steps < MAX_LOOKUP_STEPS
         return if expiring?(index)
         return index if index < limit
         index = yield @slots[index - first_index]
+        steps += 1
       end
     end
 

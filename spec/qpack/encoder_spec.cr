@@ -138,12 +138,14 @@ describe QPACK::Encoder do
       encoder.insert_count.should eq 1
     end
 
-    it "accepts other names" do
-      encoder = QPACK::Encoder.new(4096, 100, never_index: Set{"x-api-key"})
-      encoder.encode(0, headers({"X-Api-Key", "k"}))
+    it "accepts other names regardless of case" do
+      encoder = QPACK::Encoder.new(4096, 100, never_index: Set{"X-Api-Key"})
+      encoder.encode(0, headers({"X-Api-Key", "secret"}))
       encoder.insert_count.should eq 0
-      encoder.encode(0, headers({"authorization", "k"}))
-      encoder.insert_count.should eq 1
+      encoder.encode(4, headers({"x-api-key", "secret"}))
+      String.new(encoder.take_instructions).should_not contain "secret"
+      encoder.encode(8, headers({"authorization", "k"}))
+      encoder.insert_count.should be >= 1
     end
   end
 

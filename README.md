@@ -4,8 +4,9 @@ Field compression for HTTP/3 ([RFC 9204](https://www.rfc-editor.org/rfc/rfc9204.
 
 - Complete encoder and decoder: static and dynamic table, Huffman coding, blocked streams,
   acknowledgments, never-indexed fields.
-- Safe by default: bounded memory whatever the peer does, a limit on decompressed size, literals
-  for credentials.
+- Safe by default: bounded dynamic table and decompressed section size (with callers limiting
+  compressed HEADERS frames and not reading ahead on a blocked stream), and literals for
+  credentials.
 - Compresses about as well as [ls-qpack](https://github.com/litespeedtech/ls-qpack), against which
   it is tested in both directions.
 - May be used from many fibers and threads at once.

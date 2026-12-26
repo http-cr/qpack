@@ -18,18 +18,27 @@ class Simulation
   # Counts what happened, over all runs.
   class_getter statistics = Hash(String, Int64).new(0_i64)
 
+  @maximum : UInt64
   @limit : UInt64
+  @settings_applied = true
+  @max_section_size : UInt64
 
   def initialize(seed : Int32)
     @random = Random.new(seed)
-    maximum = [0_u64, 64_u64, 100_u64, 128_u64, 256_u64, 512_u64, 4096_u64].sample(@random)
-    capacity = @random.next_bool ? maximum : @random.rand(maximum + 1)
+    @maximum = [0_u64, 64_u64, 100_u64, 128_u64, 256_u64, 512_u64, 4096_u64].sample(@random)
+    capacity = @random.next_bool ? @maximum : @random.rand(@maximum + 1)
     @limit = [0_u64, 1_u64, 2_u64, 5_u64, 100_u64].sample(@random)
-    @encoder = QPACK::Encoder.new(maximum, @limit, capacity: capacity, huffman: @random.next_bool)
-    @decoder = QPACK::Decoder.new(maximum, @limit)
+    @max_section_size = @random.rand(4) == 0 ? 180_u64 : QPACK::Decoder::DEFAULT_MAX_FIELD_SECTION_SIZE
+    @settings_applied = @random.rand(3) != 0
+    @encoder = if @settings_applied
+                 QPACK::Encoder.new(@maximum, @limit, capacity: capacity, huffman: @random.next_bool)
+               else
+                 QPACK::Encoder.new(capacity: capacity, huffman: @random.next_bool)
+               end
+    @decoder = QPACK::Decoder.new(@maximum, @limit, max_field_section_size: @max_section_size)
     # Receives every instruction immediately, to know what the encoder's table
     # looks like.
-    @mirror = QPACK::Decoder.new(maximum, @limit)
+    @mirror = QPACK::Decoder.new(@maximum, @limit)
     @encoder_stream = IO::Memory.new
     @decoder_stream = IO::Memory.new
     @streams = {} of UInt64 => Deque(Sent)
@@ -51,6 +60,12 @@ class Simulation
   end
 
   private def step : Nil
+    if !@settings_applied && @random.rand(20) == 0
+      @encoder.apply_settings(@maximum, @limit)
+      @settings_applied = true
+      count "late_settings"
+      return
+    end
     case @random.rand(100)
     when 0...30  then send_section
     when 30...55 then deliver_encoder_stream(@random.rand(1..40))
@@ -108,7 +123,12 @@ class Simulation
       raise Failure.new("sections unblocked out of order") unless result == expected_result
       @blocked.delete(result.stream_id) if @blocked[result.stream_id].empty?
       count "unblocked"
-      verify(result.wait, list)
+      begin
+        verify(result.wait, list)
+      rescue QPACK::FieldSectionTooLargeError
+        raise Failure.new("section should have fit") if list.field_section_size <= @max_section_size
+        count "too_large"
+      end
     end
   end
 
@@ -125,7 +145,13 @@ class Simulation
     sent = @streams[stream_id].shift
 
     buffer = sent.section.dup
-    result = @decoder.decode(stream_id, buffer)
+    result = begin
+      @decoder.decode(stream_id, buffer)
+    rescue QPACK::FieldSectionTooLargeError
+      raise Failure.new("section should have fit") if sent.headers.field_section_size <= @max_section_size
+      count "too_large"
+      return
+    end
     buffer.fill(0xff)
     case result
     in QPACK::Headers
@@ -226,6 +252,6 @@ puts "#{runs} runs: #{Simulation.statistics}"
 failures.each { |message, seeds| puts "#{seeds.size} failures, first with seed #{seeds.first}: #{message}" }
 exit 1 unless failures.empty?
 
-expected = %w[sections dynamic blocked unblocked cancelled discarded insertions]
+expected = %w[sections dynamic blocked unblocked cancelled discarded insertions late_settings too_large]
 missing = expected.reject { |event| Simulation.statistics[event] > 0 }
 abort "The simulation never covered: #{missing.join(", ")}" unless missing.empty?

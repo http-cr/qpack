@@ -102,3 +102,15 @@ encoded = 0_u64
   cost = microseconds(1000) { encoder.encode(encoded * 4, list) }
   puts "  #{sections.to_s.rjust(8)} sections: encode #{cost} µs, memory +#{(memory - before) // 1024} KiB"
 end
+
+puts "\nEncoder with repeated name and no acknowledgments (blocked: 0)"
+{4096_u64, 65_536_u64}.each do |capacity|
+  encoder = QPACK::Encoder.new(capacity, 0_u64, capacity: capacity)
+  1000.times do |i|
+    headers = QPACK::Headers.new([{"x-same", "val-#{i}"}])
+    2.times { encoder.encode(i.to_u64 * 4, headers) }
+  end
+  section_headers = QPACK::Headers.new(Array.new(100) { |i| {"x-same", "probe-#{i}"} })
+  cost = microseconds(100) { encoder.encode(999_996_u64, section_headers) }
+  puts "  capacity #{capacity.to_s.rjust(6)} (#{encoder.insert_count} entries): 100 fields #{cost} µs"
+end

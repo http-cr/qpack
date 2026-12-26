@@ -61,7 +61,7 @@ describe QPACK::Decoder do
           name, value, never_index = expected
           decoder.decode(0, hex.hexbytes).should eq QPACK::Headers.new.add(name, value, never_index: never_index)
         else
-          expect_raises(QPACK::DecompressionError) { decoder.decode(0, hex.hexbytes) }
+          expect_raises(QPACK::DecompressionError) { decoder_with_entries(2).decode(0, hex.hexbytes) }
         end
       end
     end
@@ -99,24 +99,21 @@ describe QPACK::Decoder do
     end
 
     it "rejects references at or above the Required Insert Count" do
-      decoder = decoder_with_entries(3)
       # Required Insert Count 1; in each case the entry with index 1 exists.
-      expect_decompression_error(decoder, Bytes[0x02, 0x01, 0x80], "not below Required Insert Count 1")
-      expect_decompression_error(decoder, Bytes[0x02, 0x01, 0x40, 0x00], "not below Required Insert Count 1")
-      expect_decompression_error(decoder, Bytes[0x02, 0x00, 0x10], "not below Required Insert Count 1")
-      expect_decompression_error(decoder, Bytes[0x02, 0x00, 0x00, 0x00], "not below Required Insert Count 1")
+      expect_decompression_error(decoder_with_entries(3), Bytes[0x02, 0x01, 0x80], "not below Required Insert Count 1")
+      expect_decompression_error(decoder_with_entries(3), Bytes[0x02, 0x01, 0x40, 0x00], "not below Required Insert Count 1")
+      expect_decompression_error(decoder_with_entries(3), Bytes[0x02, 0x00, 0x10], "not below Required Insert Count 1")
+      expect_decompression_error(decoder_with_entries(3), Bytes[0x02, 0x00, 0x00, 0x00], "not below Required Insert Count 1")
     end
 
     it "rejects relative indices beyond the base" do
-      decoder = decoder_with_entries(3)
-      expect_decompression_error(decoder, Bytes[0x02, 0x00, 0x81], "not below base 1")
-      expect_decompression_error(decoder, Bytes[0x02, 0x00, 0x41, 0x00], "not below base 1")
+      expect_decompression_error(decoder_with_entries(3), Bytes[0x02, 0x00, 0x81], "not below base 1")
+      expect_decompression_error(decoder_with_entries(3), Bytes[0x02, 0x00, 0x41, 0x00], "not below base 1")
     end
 
     it "rejects a Required Insert Count larger than necessary" do
-      decoder = decoder_with_entries(3)
-      expect_decompression_error(decoder, Bytes[0x03, 0x00, 0x81], "Required Insert Count is 2 but 1 would do")
-      expect_decompression_error(decoder, Bytes[0x03, 0x00, 0xd1], "Required Insert Count is 2 but 0 would do")
+      expect_decompression_error(decoder_with_entries(3), Bytes[0x03, 0x00, 0x81], "Required Insert Count is 2 but 1 would do")
+      expect_decompression_error(decoder_with_entries(3), Bytes[0x03, 0x00, 0xd1], "Required Insert Count is 2 but 0 would do")
     end
 
     it "reconstructs the Required Insert Count across wraparounds" do
@@ -131,10 +128,19 @@ describe QPACK::Decoder do
     end
 
     it "rejects impossible Encoded Insert Counts" do
-      decoder = new_decoder(64)
-      expect_decompression_error(decoder, Bytes[0x05, 0x00, 0x80], "exceeds 4")
-      expect_decompression_error(decoder, Bytes[0x04, 0x00, 0x80], "is invalid")
-      expect_decompression_error(decoder, Bytes[0x01, 0x00, 0x80], "not encoded as zero")
+      expect_decompression_error(new_decoder(64), Bytes[0x05, 0x00, 0x80], "exceeds 4")
+      expect_decompression_error(new_decoder(64), Bytes[0x04, 0x00, 0x80], "is invalid")
+      expect_decompression_error(new_decoder(64), Bytes[0x01, 0x00, 0x80], "not encoded as zero")
+    end
+
+    it "fails permanently after a DecompressionError" do
+      decoder = new_decoder
+      blocked = decoder.decode(4, Bytes[0x02, 0x00, 0x80]).should be_a(QPACK::BlockedSection)
+      expect_decompression_error(decoder, Bytes[0, 0, 0xff, 0x24], "static table index 99")
+      expect_decompression_error(decoder, Bytes[0, 0, 0xd1], "static table index 99")
+      expect_raises(QPACK::DecompressionError, "static table index 99") { decoder.process_encoder_instructions(CAPACITY_4096) }
+      expect_raises(QPACK::DecompressionError, "static table index 99") { blocked.wait(DEADLINE) }
+      decoder.blocked_stream_count.should eq 0
     end
 
     it "enforces the maximum size exactly" do
@@ -235,20 +241,19 @@ describe QPACK::Decoder do
       decoder.take_instructions.should eq Bytes[0x80, 0x80]
     end
 
-    it "reports a malformed section once and forgets it" do
+    it "reports a malformed unblocked section and fails the decoder permanently" do
       decoder = new_decoder
       # Required Insert Count 1, static index 99.
       bad = decoder.decode(0, Bytes[0x02, 0x00, 0xff, 0x24]).should be_a(QPACK::BlockedSection)
-      good = decoder.decode(4, Bytes[0x02, 0x00, 0x80]).should be_a(QPACK::BlockedSection)
+      still_blocked = decoder.decode(8, Bytes[0x03, 0x00, 0x80]).should be_a(QPACK::BlockedSection)
       decoder.process_encoder_instructions(CAPACITY_4096).should be_empty
-      decoder.process_encoder_instructions(INSERT_AB).should eq [bad, good]
+      decoder.process_encoder_instructions(INSERT_AB).should eq [bad]
       bad.error.should be_a(QPACK::DecompressionError)
       expect_raises(QPACK::DecompressionError, "static table index 99") { bad.wait }
-      good.wait.should eq headers({"a", "b"})
+      expect_raises(QPACK::DecompressionError, "static table index 99") { still_blocked.wait(DEADLINE) }
       decoder.blocked_stream_count.should eq 0
-      decoder.process_encoder_instructions(INSERT_AB).should be_empty
-      # The section of stream 0 is not acknowledged.
-      decoder.take_instructions.should eq Bytes[0x84, 0x01]
+      expect_raises(QPACK::DecompressionError, "static table index 99") { decoder.process_encoder_instructions(INSERT_AB) }
+      expect_raises(QPACK::DecompressionError, "static table index 99") { decoder.decode(12, Bytes[0, 0, 0xd1]) }
     end
 
     it "reports and acknowledges an unblocked section that is too large" do

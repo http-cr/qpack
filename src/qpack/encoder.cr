@@ -71,15 +71,16 @@ module QPACK
     # *capacity* limits the size of the dynamic table to what we are willing to
     # store, whatever the peer allows.
     #
-    # Fields named in *never_index* are treated as if they were marked
-    # individually with `Headers#add`.
+    # Fields named in *never_index* (case-insensitive) are treated as if they
+    # were marked individually with `Headers#add`.
     #
     # Raises `ArgumentError` if *capacity* exceeds `MAX_CAPACITY`.
     def initialize(max_table_capacity : UInt64 = 0_u64, max_blocked_streams : UInt64 = 0_u64, *,
                    @capacity : UInt64 = DEFAULT_CAPACITY, @huffman : Bool = true,
-                   @never_index : Set(String) = NEVER_INDEX)
+                   never_index : Enumerable(String) = NEVER_INDEX)
       raise ArgumentError.new("Capacity exceeds #{MAX_CAPACITY}") if @capacity > MAX_CAPACITY
 
+      @never_index = never_index.same?(NEVER_INDEX) ? NEVER_INDEX : never_index.map { |name| lowercase(name) }.to_set
       @max_table_capacity = 0_u64
       @table = EncoderTable.new(0_u64)
       @tracker = SectionTracker.new(@table)
@@ -95,7 +96,9 @@ module QPACK
     # An encoder may have been created without them, or for 0-RTT with
     # remembered ones. Raises `DecoderStreamError` if the peer changed a
     # non-zero table capacity or lowered the number of blocked streams, which is
-    # forbidden after 0-RTT.
+    # forbidden after 0-RTT. Callers that need a distinct HTTP/3 settings error
+    # (RFC 9114 Section 7.2.4.2) for a lowered blocked-stream limit should check
+    # that before calling this method.
     #
     # ```
     # encoder = QPACK::Encoder.new
@@ -186,7 +189,7 @@ module QPACK
 
     private def normalize(field : Field) : Field
       name = field.name
-      name = lowercase(name) if name.each_byte.any? { |byte| 0x41 <= byte <= 0x5a }
+      name = lowercase(name) if name.to_slice.any? { |byte| 0x41 <= byte <= 0x5a }
       Field.new(name, field.value, field.never_index? || sensitive?(name, field.value))
     end
 
