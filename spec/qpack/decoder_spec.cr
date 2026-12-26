@@ -143,6 +143,25 @@ describe QPACK::Decoder do
       decoder.blocked_stream_count.should eq 0
     end
 
+    it "stops decoding on the first unblocked DecompressionError and fails remaining blocked sections" do
+      decoder = new_decoder
+      good_first = decoder.decode(0, Bytes[0x02, 0x00, 0x80]).should be_a(QPACK::BlockedSection)
+      bad_first = decoder.decode(4, Bytes[0x02, 0x00, 0xff, 0x24]).should be_a(QPACK::BlockedSection)
+      good_after = decoder.decode(8, Bytes[0x02, 0x00, 0x80]).should be_a(QPACK::BlockedSection)
+      still_blocked = decoder.decode(12, Bytes[0x03, 0x00, 0x80]).should be_a(QPACK::BlockedSection)
+
+      ready = decoder.process_encoder_instructions(CAPACITY_4096 + Bytes[0x41, 0x61, 0x01, 0x31])
+      ready.map(&.stream_id).should eq [0_u64, 4_u64, 8_u64, 12_u64]
+      good_first.wait(DEADLINE).should eq headers({"a", "1"})
+      expect_raises(QPACK::DecompressionError, "static table index 99") { bad_first.wait(DEADLINE) }
+      expect_raises(QPACK::DecompressionError, "static table index 99") { good_after.wait(DEADLINE) }
+      expect_raises(QPACK::DecompressionError, "static table index 99") { still_blocked.wait(DEADLINE) }
+      # Only stream 0 was acknowledged; stream 8 was never decoded or acknowledged.
+      decoder.take_instructions.should eq Bytes[0x80]
+      decoder.blocked_stream_count.should eq 0
+      expect_decompression_error(decoder, Bytes[0, 0, 0xd1], "static table index 99")
+    end
+
     it "enforces the maximum size exactly" do
       decoder = QPACK::Decoder.new(max_field_section_size: 84)
       # :method: GET counts 42 bytes.
@@ -247,7 +266,7 @@ describe QPACK::Decoder do
       bad = decoder.decode(0, Bytes[0x02, 0x00, 0xff, 0x24]).should be_a(QPACK::BlockedSection)
       still_blocked = decoder.decode(8, Bytes[0x03, 0x00, 0x80]).should be_a(QPACK::BlockedSection)
       decoder.process_encoder_instructions(CAPACITY_4096).should be_empty
-      decoder.process_encoder_instructions(INSERT_AB).should eq [bad]
+      decoder.process_encoder_instructions(INSERT_AB).should eq [bad, still_blocked]
       bad.error.should be_a(QPACK::DecompressionError)
       expect_raises(QPACK::DecompressionError, "static table index 99") { bad.wait }
       expect_raises(QPACK::DecompressionError, "static table index 99") { still_blocked.wait(DEADLINE) }

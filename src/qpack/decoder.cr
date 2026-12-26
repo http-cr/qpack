@@ -132,7 +132,10 @@ module QPACK
     #
     # Returns the field sections that ceased to be blocked, for applications
     # that do not use `BlockedSection#wait`. All of them are ready, but some may
-    # have failed.
+    # have failed. If an unblocked section fails with `DecompressionError`,
+    # decoding stops immediately, every remaining blocked section fails with
+    # that error and is included in the returned array, and the connection must
+    # be closed.
     #
     # Raises `EncoderStreamError` if the bytes are invalid. The connection must
     # then be closed; all blocked sections fail with that error, and so does
@@ -222,7 +225,7 @@ module QPACK
     private def decode_unblocked : Array(BlockedSection)
       ready = [] of BlockedSection
       @blocked.reject! do |_, sections|
-        while (section = sections.first?) && section.required_insert_count <= @table.insert_count
+        while !@failure && (section = sections.first?) && section.required_insert_count <= @table.insert_count
           outcome = decode_blocked(section)
           section.complete(outcome)
           ready << sections.shift
@@ -234,7 +237,13 @@ module QPACK
         sections.empty?
       end
       if error = @failure
-        fail_blocked(error)
+        @blocked.each_value do |sections|
+          sections.each do |section|
+            section.complete(error)
+            ready << section
+          end
+        end
+        @blocked.clear
       end
       ready
     end

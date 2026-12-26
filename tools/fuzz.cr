@@ -31,11 +31,13 @@ iterations.times do |iteration|
   max_size = [32_u64, 128_u64, 1000_u64].sample(random)
   encoder = QPACK::Encoder.new(4096, 100, capacity: 4096)
   decoder = QPACK::Decoder.new(capacity, 2, max_field_section_size: max_size)
+  stream_decoder = QPACK::Decoder.new(capacity, 2, max_field_section_size: max_size)
   sections = Array.new(3) do |index|
     encoder.encode(index.to_u64 * 4, [{"x-a", "#{random.rand(3)}"}, {"x-b", "value"}, {":path", "/x"}])
   end
   instructions = encoder.take_instructions
   decoder_failed = false
+  stream_decoder_failed = false
   encoder_failed = false
 
   4.times do
@@ -56,13 +58,13 @@ iterations.times do |iteration|
       end
     end
 
-    unless decoder_failed
+    unless stream_decoder_failed
       begin
         name = "encoder stream"
-        decoder.process_encoder_instructions(random.next_bool ? noise.call(random.rand(14)) : mutate.call(instructions))
+        stream_decoder.process_encoder_instructions(random.next_bool ? noise.call(random.rand(14)) : mutate.call(instructions))
         results["encoder stream: ok"] += 1
       rescue error : QPACK::EncoderStreamError
-        decoder_failed = true
+        stream_decoder_failed = true
         results["encoder stream: #{error.class}"] += 1
       rescue error
         STDERR.puts "iteration #{iteration}, #{name}:"

@@ -80,7 +80,8 @@ module QPACK
                    never_index : Enumerable(String) = NEVER_INDEX)
       raise ArgumentError.new("Capacity exceeds #{MAX_CAPACITY}") if @capacity > MAX_CAPACITY
 
-      @never_index = never_index.same?(NEVER_INDEX) ? NEVER_INDEX : never_index.map { |name| lowercase(name) }.to_set
+      @never_index = Set(String).new
+      never_index.each { |name| @never_index << lowercase(name) }
       @max_table_capacity = 0_u64
       @table = EncoderTable.new(0_u64)
       @tracker = SectionTracker.new(@table)
