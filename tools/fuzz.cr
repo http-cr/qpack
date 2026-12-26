@@ -58,6 +58,29 @@ iterations.times do |iteration|
       end
     end
 
+    unless decoder_failed || iteration.even?
+      begin
+        name = "decode unblock"
+        ready = decoder.process_encoder_instructions(instructions)
+        ready.each do |section|
+          if section.error.is_a?(QPACK::DecompressionError)
+            decoder_failed = true
+            results["decode unblock: DecompressionError"] += 1
+          elsif section.error
+            results["decode unblock: #{section.error.class}"] += 1
+          else
+            results["decode unblock: ok"] += 1
+          end
+        end
+      rescue error : QPACK::EncoderStreamError
+        decoder_failed = true
+        results["decode unblock: #{error.class}"] += 1
+      rescue error
+        STDERR.puts "iteration #{iteration}, #{name}:"
+        raise error
+      end
+    end
+
     unless stream_decoder_failed
       begin
         name = "encoder stream"
@@ -89,4 +112,4 @@ iterations.times do |iteration|
 end
 
 results.to_a.sort!.each { |result, count| puts "#{count.to_s.rjust(9)} #{result}" }
-abort "Some parser never succeeded or never failed" if results.size < 7
+abort "Some parser never succeeded or never failed" if results.size < 9
