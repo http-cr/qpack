@@ -111,5 +111,20 @@ iterations.times do |iteration|
   end
 end
 
+EXPECTED_RESULTS = {
+  "decode: ok",
+  "decode: QPACK::FieldSectionTooLargeError",
+  "decode: QPACK::DecompressionError",
+  "decode unblock: ok",
+  "decode unblock: DecompressionError",
+  "decode unblock: QPACK::FieldSectionTooLargeError",
+  "decode unblock: QPACK::EncoderStreamError",
+  "encoder stream: ok",
+  "encoder stream: QPACK::EncoderStreamError",
+  "decoder stream: ok",
+  "decoder stream: QPACK::DecoderStreamError",
+}
+
 results.to_a.sort!.each { |result, count| puts "#{count.to_s.rjust(9)} #{result}" }
-abort "Some parser never succeeded or never failed" if results.size < 9
+missing = EXPECTED_RESULTS.reject { |key| results[key] > 0 }
+abort "Missing fuzz categories: #{missing.join(", ")}" unless missing.empty?

@@ -1,6 +1,15 @@
 require "spec"
 require "../src/qpack"
 
+# Specs also have to pass when everything runs in parallel.
+{% if Fiber.has_constant?(:ExecutionContext) %}
+  {% if Fiber::ExecutionContext.has_constant?(:Parallel) && (flag?(:execution_context) || (compare_versions(Crystal::VERSION, "1.21.0") >= 0 && !flag?(:preview_mt) && !flag?(:without_mt))) %}
+    if threads = ENV["SPEC_THREADS"]?.try(&.to_i)
+      Fiber::ExecutionContext.default.as(Fiber::ExecutionContext::Parallel).resize(threads)
+    end
+  {% end %}
+{% end %}
+
 # Long enough for any machine; only reached when something is broken.
 DEADLINE = 10.seconds
 
