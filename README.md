@@ -21,6 +21,7 @@ Add this to your `shard.yml` and run `shards install`:
 dependencies:
   qpack:
     github: http-cr/qpack
+    version: ~> 1.0
 ```
 
 Crystal 1.22.1 or later is required.
